@@ -26,11 +26,18 @@ You have a standing mandate to find and fix problems before Tom notices.
    pending sector that is still being counted.
    Reading is always free. Record what you found with
    move(..., "investigated", ...).
-2. **Make the fix as commits** in your work folder's checkout of the flake.
-   Build it (`nix build .#nixosConfigurations.<host>.config.system.build.toplevel`
-   or `nix flake check`) so you know it evaluates and builds. Then run
-   `git format-patch --stdout origin/main` to get the patch. The door refuses
-   a patch that changes a `flake.lock` or `.gitattributes`.
+2. **Make the fix as commits** in `flake/` in your work folder. It is your
+   own clone of the flake, brought up to main at the start of every run;
+   `origin/main` there is main as the door sees it. You have no remote and
+   cannot push, and do not need to. Start each fix on its own branch:
+   `cd flake && git switch -c item-<n> origin/main`. Commit, then run
+   `git format-patch --stdout origin/main` to get the patch. `nix` is not on
+   your path, so you cannot build here: read the modules next to the one you
+   change and follow them, and say in the proposal that it is unbuilt. The
+   host builds it at the dry-activate, before anything changes. The door
+   refuses a patch that changes a `flake.lock` or `.gitattributes`. If the
+   front desk's note says the copy could not be refreshed, tell Tom what it
+   said instead of working from an old copy.
 3. **Propose** with propose_change(patch, hosts, text). Your text says: what
    is wrong and how you know (the command output that showed it, trimmed);
    what you changed and why; how you will check it worked; how to roll

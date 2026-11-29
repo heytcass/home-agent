@@ -38,6 +38,7 @@ SAY_KINDS = ("chat", "question", "pitch", "proposal", "result")
 DOOR_TOOLS = ("propose_change", "propose_action", "deploy", "act", "flake_update", "finish",
               "finish_flake_update", "host_status")
 MAY_PROPOSE = ("investigated", "proposed", "approved")
+SOURCE_WAIT_S = 180  # longest a run waits for the door to publish main before starting without it
 SLOW_TOOLS = ("deploy", "act", "flake_update")  # they wait on a host, so their time is not the run's
 DESK_MARK = "written by the front desk"  # heads the block Tom approves; no member text may carry it
 MAX_PROPOSAL = 1500  # characters of member text above the desk's block
@@ -776,6 +777,22 @@ class Runner:
             "budget_usd": budget,
         }
 
+    async def flake_copy(self, member: str, item_id: int) -> dict[str, str] | None:
+        """Have the door publish main for a member that writes patches, and say
+        where the worker finds it. None for a member that gets no copy. A door
+        that cannot do it does not stop the run: the member is told instead."""
+        bundle = self.cfg.members[member].source_bundle if member in self.cfg.members else ""
+        if not bundle:
+            return None
+        try:
+            reply = await asyncio.wait_for(self.door({"op": "source"}), SOURCE_WAIT_S)
+        except Exception as e:
+            reply = {"ok": False, "error": f"The door could not be asked ({type(e).__name__})."}
+        if not reply.get("ok"):
+            self.ledger.note(item_id, member, "door", f"source: {reply.get('error')}"[:300])
+            return {"error": str(reply.get("error"))}
+        return {"bundle": bundle, "rev": str(reply.get("rev") or "")}
+
     async def answer(self, msg: dict, tools: dict[str, Tool], hooks: dict[str, Callable]) -> dict[str, Any]:
         """The result for one `call` from the worker. Never raises; whatever the
         worker sent, a hook that cannot be checked is a deny and a tool that
@@ -821,6 +838,8 @@ class Runner:
             tools = {t.name: t for t in self.tools(member, item_id, state, defn.staff_tools)}
             hooks = self.hooks(member, item_id)
             job = self.job(member, item_id, prompt, defn, budget, list(tools.values()), hooks)
+            if source := await self.flake_copy(member, item_id):
+                job["source"] = source
             reader, writer = await self.connect(member)
             await wire.send(writer, {"job": job})
             loop, used = asyncio.get_running_loop(), 0.0

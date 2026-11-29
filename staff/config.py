@@ -21,6 +21,7 @@ class Member:
     model: str
     workdir: str = ""  # where this member's Agent SDK runs happen
     socket: str = ""  # the member worker's Unix socket; empty means not configured
+    source_bundle: str = ""  # where the door publishes main for this member; empty means it gets no copy
 
     def token(self) -> str:
         return Path(self.token_file).read_text().strip()

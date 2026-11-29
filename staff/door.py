@@ -45,6 +45,7 @@ MAX_DIFF = 200_000  # bytes of diff in a prepare reply
 SETTLE_S = 150  # after a failed switch, how long to watch the host go back
 MAX_REQUEST = 4 * MAX_PATCH  # a patch grows when JSON-escaped
 FLAKE_BRANCH = "staff/flake-update"
+MAIN_REF = "refs/remotes/origin/main"
 POLL_S = 10
 STATUS_TIMEOUT_S = 30
 CONFIRM_MARGIN_S = 30  # stop waiting this long before the host's revert fires
@@ -272,13 +273,17 @@ class Door:
             raise Refused(f"git {args[0]} failed: {_tail(err or out.decode(errors='replace'), 500)}")
         return out.decode(errors="replace")
 
-    async def _detach_at_main(self) -> None:
-        """Fetch, then put the work tree on a clean, detached origin/main."""
+    async def _fetch(self) -> None:
+        """Bring origin up to date, cloning first if this is the first use."""
         if not Path(self.checkout, ".git").exists():
             rc, _, err = await self.run(["git", "clone", "--quiet", self.cfg["repo_url"], self.checkout])
             if rc != 0:
                 raise Refused(f"git clone failed: {_tail(err, 500)}")
         await self._git("fetch", "--quiet", "--prune", "origin")
+
+    async def _detach_at_main(self) -> None:
+        """Fetch, then put the work tree on a clean, detached origin/main."""
+        await self._fetch()
         await self._git("am", "--abort", check=False)
         await self._git("checkout", "--quiet", "--force", "--detach", "origin/main")
         await self._git("clean", "-fdxq")
@@ -524,6 +529,31 @@ class Door:
             raise Refused(f"{host} did not accept the reboot.", log=_tail(out))
         return {"log": _tail(out)}
 
+    async def source(self, req: dict) -> dict:
+        """Publish main as a git bundle that members who write patches may read.
+
+        The door holds the only key that can read the repository, so this is
+        how a member gets something to make a patch against. A bundle is one
+        file: reading it runs nothing of the door's and needs no key. It
+        changes no host and nothing in the repository, so it needs no yes.
+        """
+        path = self.cfg.get("source_bundle")
+        if not path:
+            raise Refused("The door has no place to publish a copy of the flake (source_bundle is not set).")
+        async with self.repo:
+            await self._fetch()
+            rev = (await self._git("rev-parse", "--verify", MAIN_REF)).strip()
+            if not REV_RE.fullmatch(rev):
+                raise Refused("origin/main could not be read.")
+            if self.state.get("source_rev") != rev or not Path(path).exists():
+                new = f"{path}.new"
+                await self._git("bundle", "create", "--quiet", new, MAIN_REF)
+                os.chmod(new, 0o640)  # the folder's group reads it; the door's umask would hide it
+                os.replace(new, path)
+                self.state["source_rev"] = rev
+                self._save()
+        return {"rev": rev, "bundle": path}
+
     async def status(self, req: dict) -> dict:
         host = self._host(req)
         st = await self._status(host)
@@ -572,7 +602,7 @@ class Door:
         return {"rev": rev, "branch": branch}
 
     OPS = {"prepare": prepare, "deploy": deploy, "flake_update": flake_update, "restart": restart,
-           "reboot": reboot, "status": status, "finish": finish}
+           "reboot": reboot, "status": status, "finish": finish, "source": source}
 
     # --- the socket ---
 

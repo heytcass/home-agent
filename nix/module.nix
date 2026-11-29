@@ -38,6 +38,11 @@ let
   memberDir = name: "${membersDir}/${name}";
   relayDir = "${cfg.stateDir}/relay";
   doorDir = "${cfg.stateDir}/door";
+  # Where the door publishes main as a git bundle. The door writes it; the
+  # members with `flakeCopy` read it, through `sourceGroup`; nobody else gets in.
+  sourceDir = "${cfg.stateDir}/source";
+  sourceBundle = "${sourceDir}/main.bundle";
+  sourceGroup = "home-staff-source";
 
   runDir = "/run/home-staff";
   memberSocket = name: "${runDir}/members/${name}.sock";
@@ -87,6 +92,7 @@ let
       model = m.model;
       workdir = "${memberDir name}/work";
       socket = memberSocket name;
+      source_bundle = lib.optionalString m.flakeCopy sourceBundle;
     }) cfg.members;
   } cfg.extraSettings;
 
@@ -111,6 +117,7 @@ let
     socket = doorSocket;
     repo_url = cfg.door.repoUrl;
     checkout = "${doorDir}/flake";
+    source_bundle = sourceBundle;
     state_path = "${doorDir}/state.json";
     ssh_key = credential "home-staff-door" "deploy-key";
     hosts = lib.mapAttrs (_: h: h.address) cfg.door.hosts;
@@ -249,6 +256,18 @@ let
         default = [ ];
         example = [ "systemd-journal" ];
         description = "Extra groups for this member's user, for read access on the staff's own host.";
+      };
+      flakeCopy = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Give this member a copy of the homelab flake to write patches
+          against: a clone in `flake/` in its work folder, brought up to
+          `main` at the start of each run from a bundle the door publishes.
+          The member gets no key to the repository and cannot push; its
+          patches still go through the door. For members whose definition
+          lists `propose_change`.
+        '';
       };
     };
   };
@@ -516,6 +535,7 @@ in
       ${doorUser} = {
         isSystemUser = true;
         group = doorUser;
+        extraGroups = [ sourceGroup ];
         home = doorDir;
         createHome = false;
         description = "Home staff deploy door";
@@ -523,14 +543,14 @@ in
     } // lib.mapAttrs' (name: m: lib.nameValuePair (memberUser name) {
       isSystemUser = true;
       group = memberUser name;
-      extraGroups = m.extraGroups;
+      extraGroups = m.extraGroups ++ lib.optional m.flakeCopy sourceGroup;
       home = memberDir name;
       createHome = false;
       description = "Home staff member ${name}";
     }) cfg.members;
 
     users.groups = lib.genAttrs
-      ([ deskUser relayUser doorUser ] ++ map memberUser memberNames)
+      ([ deskUser relayUser doorUser sourceGroup ] ++ map memberUser memberNames)
       (_: { });
 
     # ---- directories -------------------------------------------------------
@@ -545,6 +565,9 @@ in
       "d ${runDir} 0711 root root -"
       # Only the front desk may even reach the member sockets.
       "d ${runDir}/members 0710 root ${deskUser} -"
+      # The door writes the bundle of main here; `flakeCopy` members read it.
+      # Setgid, so the file the door writes belongs to the readers' group.
+      "d ${sourceDir} 2750 ${doorUser} ${sourceGroup} -"
     ];
 
     environment.etc."home-staff/config.toml".source = configFile;
@@ -718,6 +741,8 @@ in
           LoadCredential = [ "deploy-key:${cfg.door.deployKeyFile}" ];
           StateDirectory = [ (rel doorDir) ];
           StateDirectoryMode = "0700";
+          # The one place outside its own folder the door writes: the bundle.
+          ReadWritePaths = [ sourceDir ];
           RuntimeDirectory = [ "home-staff-door" ];
           RuntimeDirectoryMode = "0750";
           WorkingDirectory = doorDir;

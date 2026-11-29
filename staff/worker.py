@@ -12,6 +12,8 @@ import asyncio
 import contextlib
 import os
 import socket
+import subprocess
+from pathlib import Path
 from typing import Any, Callable
 
 from claude_agent_sdk import ClaudeAgentOptions, HookMatcher, SdkMcpTool, create_sdk_mcp_server
@@ -20,6 +22,8 @@ from . import wire
 
 SERVER = "staff"
 TYPES = {"str": str, "int": int, "float": float, "bool": bool}
+FLAKE_DIR = "flake"  # in the work folder: the member's clone of the homelab flake
+MAIN_REF = "refs/remotes/origin/main"
 HOOK_WAIT_S = 45  # under the SDK's 60 s hook timeout, so a late answer is a deny here
 
 
@@ -100,6 +104,41 @@ def hook_stub(link: Link, matcher: str) -> Callable:
     return hook
 
 
+def refresh_flake(source: dict[str, Any], member: str, where: Path | None = None) -> str:
+    """Bring `flake/` in the work folder up to main, from the bundle the door
+    published. Returns "" when it worked, or a sentence for the member.
+
+    `origin/main` always moves to the door's main. The member's own branches
+    and uncommitted work are never touched: the checked-out branch follows
+    only when it is clean and has nothing of its own.
+    """
+    where = where or Path(FLAKE_DIR)
+    if source.get("error"):
+        return f"The door could not give you a fresh copy of the flake: {source['error']}"
+
+    def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(where), *args], check=check, capture_output=True,
+                              text=True, timeout=300, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+
+    try:
+        new = not (where / ".git").exists()
+        if new:
+            where.mkdir(parents=True, exist_ok=True)
+            git("init", "--quiet", "--initial-branch=main")
+            git("config", "user.name", member)
+            git("config", "user.email", f"{member}@home-staff.invalid")
+        git("fetch", "--quiet", str(source["bundle"]), f"+{MAIN_REF}:{MAIN_REF}")
+        if new:
+            git("checkout", "--quiet", "-B", "main", MAIN_REF)
+        elif not git("status", "--porcelain").stdout.strip():
+            git("merge", "--quiet", "--ff-only", MAIN_REF, check=False)  # it has commits of its own: leave it
+    except subprocess.CalledProcessError as e:
+        return f"The copy of the flake in {FLAKE_DIR}/ could not be refreshed: {(e.stderr or '').strip()[-300:]}"
+    except (OSError, KeyError, subprocess.TimeoutExpired) as e:
+        return f"The copy of the flake in {FLAKE_DIR}/ could not be refreshed ({type(e).__name__})."
+    return ""
+
+
 def options(job: dict[str, Any], link: Link) -> ClaudeAgentOptions:
     tools = [tool_stub(link, spec) for spec in job.get("tools", [])]
     builtins = list(job.get("builtin_tools", []))
@@ -128,7 +167,12 @@ def options(job: dict[str, Any], link: Link) -> ClaudeAgentOptions:
 async def _run(job: dict[str, Any], link: Link, query_fn: Callable) -> None:
     """One SDK query; its messages become events. Any failure becomes an error event."""
     try:
-        async with contextlib.aclosing(query_fn(prompt=job["prompt"], options=options(job, link))) as stream:
+        prompt = job["prompt"]
+        if isinstance(job.get("source"), dict):
+            problem = await asyncio.to_thread(refresh_flake, job["source"], job["member"])
+            if problem:  # the run goes on: reading the hosts needs no flake
+                prompt = f"Note from the front desk: {problem}\n\n{prompt}"
+        async with contextlib.aclosing(query_fn(prompt=prompt, options=options(job, link))) as stream:
             async for msg in stream:
                 kind = type(msg).__name__
                 if kind == "SystemMessage" and getattr(msg, "subtype", "") == "init":

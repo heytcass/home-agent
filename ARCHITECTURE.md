@@ -113,6 +113,7 @@ failure, `error` (a sentence a member can relay to Tom).
 | `{"op": "reboot", "host": "monza", "item_id": 7, "urgent": false, "approved_ts": ...}` | Reboot the host. |
 | `{"op": "finish", "item_id": 7, "rev": "...", "hosts": [...]}` or `{"op": "finish", "flake_update": true, "hosts": [...]}` | Refuse unless every host in the request's `hosts` list is confirmed on `rev`. Push the branch, fast-forward `main` to it, push `main`. |
 | `{"op": "status", "host": "suzuka"}` | Deployed revision and whether a revert is pending. |
+| `{"op": "source"}` | Fetch origin and write `origin/main` as a git bundle to `source_bundle`, if main moved since the last one. Reply `rev`. Changes no host and nothing in the repository; needs no approval. The front desk asks before each run of a member that has a flake copy, and that member's worker fetches from the file into `flake/` in its work folder. |
 
 Rules the door enforces on its own, whatever the front desk says:
 
@@ -135,7 +136,7 @@ Rules the door enforces on its own, whatever the front desk says:
 - A tree that contains a `.gitattributes` is never sent to a host.
 
 Config: a JSON file named by `DOOR_CONFIG` with `socket`, `repo_url`,
-`checkout`, `state_path`, `ssh_key`, `hosts` (name to address),
+`checkout`, `state_path`, `source_bundle` (optional), `ssh_key`, `hosts` (name to address),
 `night_start_hour`, `night_end_hour`, `revert_after_s` (default 300),
 `build_timeout_s` (default 3600), `approval_max_age_s` (default 86400).
 

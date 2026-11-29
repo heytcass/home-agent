@@ -93,7 +93,7 @@
             src = ./.;
             build-system = [ py.setuptools ];
             dependencies = pyDeps pkgs;
-            nativeCheckInputs = [ py.pytestCheckHook py.pytest-asyncio ];
+            nativeCheckInputs = [ py.pytestCheckHook py.pytest-asyncio pkgs.git ]; # the flake-copy tests drive a real git
             # The Agent SDK in nixpkgs ships without the CLI, so put it on PATH.
             makeWrapperArgs = [ "--prefix" "PATH" ":" (lib.makeBinPath [ pkgs.claude-code pkgs.git pkgs.openssh ]) ];
             # Read-only member definitions, used as members_dir by the NixOS module.

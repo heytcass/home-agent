@@ -29,7 +29,7 @@ from typing import Any, Awaitable, Callable
 
 from . import doorclient, policy, wire
 from .config import Config
-from .ledger import Ledger, RuleBroken
+from .ledger import Ledger, RuleBroken, is_round
 
 BUILTIN_TOOLS = ("Bash", "Read", "Grep", "Glob", "Edit", "Write")
 DEFAULT_TOOLS = ("Bash", "Read", "Grep", "Glob")
@@ -43,7 +43,8 @@ SLOW_TOOLS = ("deploy", "act", "flake_update")  # they wait on a host, so their 
 DESK_MARK = "written by the front desk"  # heads the block Tom approves; no member text may carry it
 MAX_PROPOSAL = 1500  # characters of member text above the desk's block
 MAX_SHOWN = 60  # changed lines the desk prints in a proposal
-MAX_OPENED = 3  # items one run may open
+MAX_OPENED = 3  # items one run may open (or put on a backlog)
+WAKE_AHEAD_MAX = 14 * 86400  # furthest ahead wake_me() may promise a check
 _HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 _REV = re.compile(r"^[0-9a-f]{40}$")
 _UNIT = re.compile(r"^[A-Za-z0-9@_.:-]+\.(service|timer|socket)$")
@@ -55,7 +56,9 @@ INSTEAD = "Propose it on the item and wait for Tom's yes."
 RULES = """\
 ## Rules for every member (from Tom's brief; enforced in part by code)
 
-1. You were woken by open work, never by the clock. Work this item; do not invent reports.
+1. You are woken by open work, or by the clock for silent work: a backlog item, a round, or a check
+   you asked for with wake_me(). The clock never earns a message by itself: a run it started speaks
+   only if it found or finished something worth Tom's time. Work this item; do not invent reports.
 2. An item is done when the world changed and you checked it. A message is never the finish line.
    Move to "verified" only with what you checked and what it showed.
    The one exception: a greeting, thanks, or a plain question that needed no change. Answer it in one
@@ -95,6 +98,10 @@ these rules are Tom's alone; you can change your behavior, never your permission
 Tools: say() is the only way to talk to Tom; your final text is never posted. move() changes the
 item's state. handoff() gives the item to the member who owns the area. remember() saves a lesson;
 after a correction from Tom, save the rule and then say() the exact rule you saved so he can veto it.
+add_backlog() puts work that is not on fire on a member's backlog; the clock starts it when that
+member is idle, one step per run. wake_me() has the clock wake you on this item later. Whenever you
+tell Tom you will check something later, call wake_me() with the time and what you will check: a
+promise without it is never kept.
 """
 
 
@@ -124,6 +131,7 @@ class Definition:
     tools: list[str]
     body: str
     staff_tools: tuple[str, ...] = ()  # door tools this member is given
+    rounds: str = ""  # the checklist under "## Rounds", given only to a round; empty means no rounds
 
 
 def parse_definition(name: str, text: str) -> Definition:
@@ -146,8 +154,36 @@ def parse_definition(name: str, text: str) -> Definition:
     unknown = [t for t in staff_tools if t not in DOOR_TOOLS]
     if unknown:
         raise ValueError(f"member {name}: no such staff tools: {', '.join(unknown)}")
+    body, rounds = _split_rounds(body)
     return Definition(name=name, model=meta.get("model") or None, tools=tools, body=body.strip(),
-                      staff_tools=staff_tools)
+                      staff_tools=staff_tools, rounds=rounds)
+
+
+def _split_rounds(body: str) -> tuple[str, str]:
+    """Take the `## Rounds` section out of a definition body. Only a round needs it,
+    so other runs are not tempted to walk it and do not pay to read it."""
+    m = re.search(r"^## Rounds[ \t]*\n(.*?)(?=^## |\Z)", body, re.S | re.M)
+    if not m:
+        return body, ""
+    return body[:m.start()] + body[m.end():], m.group(1).strip()
+
+
+def parse_when(text: str, now: float) -> float:
+    """A local time a member gives wake_me(): "YYYY-MM-DD HH:MM", or "HH:MM" for the
+    next time the clock shows it. Raises ValueError with a sentence."""
+    text = " ".join(str(text or "").split())
+    for fmt in ("%Y-%m-%d %H:%M", "%H:%M"):
+        try:
+            t = time.strptime(text, fmt)
+        except ValueError:
+            continue
+        if fmt == "%H:%M":
+            d = time.localtime(now)
+            due = time.mktime((d.tm_year, d.tm_mon, d.tm_mday, t.tm_hour, t.tm_min, 0, 0, 0, -1))
+            return due if due > now else time.mktime(
+                (d.tm_year, d.tm_mon, d.tm_mday + 1, t.tm_hour, t.tm_min, 0, 0, 0, -1))
+        return time.mktime(t[:8] + (-1,))
+    raise ValueError('at must be a local time, "YYYY-MM-DD HH:MM" or "HH:MM"')
 
 
 def _listed(raw: str) -> list[str]:
@@ -424,9 +460,17 @@ class Runner:
 
             return add
 
+        def quiet_now() -> None:
+            """A run the clock started posts nothing after the clock's day ends."""
+            until = state.get("speak_until")
+            if until is not None and ledger.now() >= until:
+                raise RuleBroken("this run was started by the clock and its hours are over; "
+                                 "hold this until tomorrow")
+
         async def send(kind: str, text: str) -> str | None:
             """Check, post, and record one message, with no other member message in between."""
             async with self.sending:
+                quiet_now()
                 unprompted = ledger.check_send(item_id, kind)
                 event_id = await self.room.say(member, item_id, kind, text)
                 sender = cfg.members[member].user_id if member in cfg.members else member
@@ -471,19 +515,80 @@ class Runner:
             if state.get("opened", 0) >= MAX_OPENED:
                 return _err(f"Refused: this run already opened {MAX_OPENED} items. Work this item; "
                             "anything else can be opened in a later run.")
-            item = next((i for i in ledger.open_items() if i.title.strip().lower() == title.lower()), None)
-            if item is not None:
-                ledger.note(item.id, member, "repeat", title)
-            else:  # the match an alert gets: closest open item by embedding, when there is one
-                embedding = None
-                if self.embed is not None:
-                    with contextlib.suppress(Exception):
-                        embedding = await self.embed(f"{title}\n{body}".strip())
-                item, new = ledger.open(title, origin="staff", actor=member, body=body, embedding=embedding)
-                if new:
-                    state["opened"] = state.get("opened", 0) + 1
-                    return _ok(f"opened item #{item.id}")
-            return _ok(f"repeat of item #{item.id} ('{item.state}'); not opened again")
+            item, new = await open_once(title, body, "staff")
+            if not new:
+                return _ok(f"repeat of item #{item.id} ('{item.state}'); not opened again")
+            ledger.assign(item.id, member, member)  # whoever found it owns it until it is handed off
+            if is_round(ledger.get(item_id)):
+                # A round's finding waits on the backlog, so the clock's limits cover working it too.
+                ledger.add_backlog(item.id, member)
+                ledger.note(item_id, member, "finding", f"#{item.id} {title}"[:200])
+            return _ok(f"opened item #{item.id}")
+
+        async def open_once(title: str, body: str, origin: str):
+            """Open an item, or find the one it repeats: the same title among open items, or
+            the match an alert gets (closest by embedding). -> (item, is_new)"""
+            if origin != "tom":
+                item = next((i for i in ledger.open_items() if i.title.strip().lower() == title.lower()), None)
+                if item is not None:
+                    ledger.note(item.id, member, "repeat", title)
+                    return item, False
+            embedding = None
+            if self.embed is not None:
+                with contextlib.suppress(Exception):
+                    embedding = await self.embed(f"{title}\n{body}".strip())
+            item, new = ledger.open(title, origin=origin, actor=member, body=body, embedding=embedding)
+            if new:
+                state["opened"] = state.get("opened", 0) + 1
+            return item, new
+
+        @tool("add_backlog", "Put work that is not on fire on a member's backlog, as a new item. owner: the "
+              "member who will do it (empty for you). The clock starts it when that member is idle. While you "
+              "work something Tom asked for, the item counts as his request.",
+              {"title": str, "body": str, "owner": str})
+        async def add_backlog(args):
+            title, body = str(args.get("title") or "").strip(), str(args.get("body") or "")
+            owner = str(args.get("owner") or "").strip() or member
+            if not title:
+                return _err("title is empty")
+            if owner not in cfg.members:
+                return _err(f"no member {owner!r}; members are {', '.join(sorted(cfg.members))}")
+            if state.get("opened", 0) >= MAX_OPENED:
+                return _err(f"Refused: this run already opened {MAX_OPENED} items. Add the rest in a later run.")
+            # Whose request it is comes from the item being worked, never from the member's say-so:
+            # only an item Tom opened makes a backlog item his, and so a reply rather than unprompted.
+            origin = "tom" if ledger.get(item_id).origin == "tom" else "staff"
+            item, new = await open_once(title, body, origin)
+            if not new:
+                return _ok(f"repeat of item #{item.id} ('{item.state}'); not added again")
+            ledger.assign(item.id, owner, member)
+            ledger.add_backlog(item.id, "tom" if origin == "tom" else member)
+            ledger.note(item_id, member, "backlog", f"#{item.id} for {owner}")
+            return _ok(f"item #{item.id} is on {owner}'s backlog")
+
+        @tool("wake_me", "Have the clock wake you on this item later, to check what you said you would. "
+              'at: local time, "YYYY-MM-DD HH:MM" or "HH:MM" (the next one). check: what you will check. '
+              "A new call replaces this item's earlier one.",
+              {"at": str, "check": str})
+        async def wake_me(args):
+            note = " ".join(str(args.get("check") or "").split())
+            if not note:
+                return _err("say what you will check")
+            if is_round(ledger.get(item_id)):
+                return _err("a round ends when it ends; open_item() the finding and wake_me() from its own run")
+            now = ledger.now()
+            try:
+                due = parse_when(args.get("at", ""), now)
+            except ValueError as e:
+                return _err(str(e))
+            if due <= now:
+                return _err("that time has passed; give one in the future")
+            if due - now > WAKE_AHEAD_MAX:
+                return _err(f"at most {WAKE_AHEAD_MAX // 86400} days ahead")
+            ledger.wake_at(item_id, member, due, note[:500])
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(due))
+            return _ok(f"The clock wakes you on item #{item_id} at {when}, or at its first chance after that "
+                       f"(it starts work only from {cfg.clock_start_hour}:00 to {cfg.clock_end_hour}:00).")
 
         @tool("handoff", "Give this item to the member who owns the area, with a note for them.",
               {"member": str, "note": str})
@@ -589,6 +694,7 @@ class Runner:
                 return _err(f"Refused: item #{item_id} is '{state_now}'. Move it to 'investigated' with what "
                             "you found, then propose.")
             try:
+                quiet_now()
                 ledger.check_send(item_id, "proposal")
             except RuleBroken as e:
                 ledger.note(item_id, member, "held", str(e)[:200])
@@ -812,7 +918,10 @@ class Runner:
         except Exception as e:
             return _err(f"{type(e).__name__}: {e}")
 
-    async def run(self, member: str, item_id: int, prompt: str) -> RunResult:
+    async def run(self, member: str, item_id: int, prompt: str, budget_usd: float | None = None,
+                  speak_until: float | None = None) -> RunResult:
+        """One run. The clock passes its own `budget_usd` (in place of per_run_cap_usd)
+        and `speak_until`, the time after which the run may post nothing."""
         left = self.ledger.budget_left(self.cfg.daily_cap_usd, self.cfg.monthly_cap_usd)
         left -= sum(self.reserved.values())  # two runs at once must not both spend the same remainder
         if left <= 0:
@@ -820,13 +929,13 @@ class Runner:
             self.ledger.note(item_id, member, "run refused", msg)
             return RunResult(False, None, 0.0, 0, "", None, msg)
 
-        state: dict = {"handoff": None}
+        state: dict = {"handoff": None, "speak_until": speak_until}
         session_id: str | None = None
         result: dict | None = None
         last_text = ""
         model = self.cfg.members[member].model if member in self.cfg.members else "unknown"
         error = ""
-        budget = min(self.cfg.per_run_cap_usd, left)
+        budget = min(self.cfg.per_run_cap_usd if budget_usd is None else budget_usd, left)
         key = id(state)
         self.reserved[key] = budget
         assumed = 0.0  # what to record if the run dies without a result

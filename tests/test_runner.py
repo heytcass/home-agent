@@ -1,6 +1,7 @@
 import asyncio
 import math
 import socket
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -585,7 +586,7 @@ def test_door_tools_only_for_members_whose_definition_lists_them(env):
     assert runner.definition("chief").staff_tools == ()
     assert "deploy" in runner.definition("fleet").staff_tools
     plain = {t.name for t in runner.tools("chief", iid, {}, runner.definition("chief").staff_tools)}
-    assert plain == {"say", "move", "open_item", "handoff", "remember", "list_items"}
+    assert plain == {"say", "move", "open_item", "handoff", "remember", "list_items", "add_backlog", "wake_me"}
     granted = {t.name for t in runner.tools("fleet", iid, {}, ("deploy", "host_status"))}
     assert granted == plain | {"deploy", "host_status"}
     with pytest.raises(ValueError):
@@ -1086,3 +1087,138 @@ async def test_asking_marks_the_item_as_waiting_on_tom(env, kind, state):
     if state != "noticed":  # the member saying so again is not an error
         again = await tool(runner, "fleet", iid, "move")({"state": state, "detail": ""})
         assert not again.get("is_error")
+
+
+# -- the clock -------------------------------------------------------------------
+
+
+def round_item(ledger, member="fleet"):
+    it, _ = ledger.open(f"{member}'s round", "staff", "frontdesk", alert_key=f"clock/round/{member}/2027-01-15 09:00")
+    ledger.assign(it.id, member, "frontdesk")
+    return it.id
+
+
+def test_the_rounds_checklist_is_only_for_rounds(env):
+    runner, _ = make(env)
+    fleet_def = runner.definition("fleet")
+    assert "Backups" in fleet_def.rounds and "## Rounds" not in fleet_def.body
+    assert "## How you write to Tom" in fleet_def.body  # the section after it is kept
+    assert runner.definition("chief").rounds == ""
+
+
+async def test_a_round_says_nothing_and_proposes_nothing(env):
+    _, ledger, _ = env
+    tools, door, room = fleet(env)
+    rid = round_item(ledger)
+    for kind in ("chat", "pitch", "question"):
+        out = await tools(rid)["say"]({"kind": kind, "text": "found something?"})
+        assert out["is_error"] and "round" in out["content"][0]["text"]
+    ledger.move(rid, "investigated", "fleet")
+    out = await propose(tools, rid)
+    assert out["is_error"] and door.asked == [] and room.said == []
+
+
+async def test_a_rounds_findings_are_owned_by_the_member_and_go_on_its_backlog(env):
+    _, ledger, _ = env
+    runner, _ = make(env)
+    known = item(ledger)  # "pool tank at 91%", already open
+    rid = round_item(ledger)
+    open_item = tool(runner, "fleet", rid, "open_item")
+    out = await open_item({"title": "spa backup is 3 days old", "body": "restic snapshots: newest 3d"})
+    new_id = int(out["content"][0]["text"].split("#")[1])
+    finding = ledger.get(new_id)
+    assert finding.owner == "fleet" and finding.origin == "staff" and ledger.on_backlog(new_id)
+    assert any(r["what"] == "finding" for r in ledger.history(rid))
+    again = await open_item({"title": "Pool tank at 91%", "body": ""})
+    assert f"repeat of item #{known}" in again["content"][0]["text"] and not ledger.on_backlog(known)
+
+
+async def test_an_item_opened_outside_a_round_is_not_put_on_the_backlog(env):
+    _, ledger, _ = env
+    runner, _ = make(env)
+    out = await tool(runner, "fleet", item(ledger), "open_item")({"title": "cert on monza expires", "body": ""})
+    new_id = int(out["content"][0]["text"].split("#")[1])
+    assert ledger.get(new_id).owner == "fleet" and not ledger.on_backlog(new_id)
+
+
+@pytest.mark.parametrize("origin, counted", [("tom", "tom"), ("staff", "chief"), ("alert", "chief")])
+async def test_a_backlog_item_is_toms_only_when_added_while_working_his_request(env, origin, counted):
+    _, ledger, _ = env
+    runner, _ = make(env)
+    iid = item(ledger, origin=origin)
+    out = await tool(runner, "chief", iid, "add_backlog")(
+        {"title": "move the media library", "body": "when there is time", "owner": "fleet"})
+    assert not out.get("is_error") and "fleet's backlog" in out["content"][0]["text"]
+    (new,) = ledger.backlog_of("fleet")
+    assert new.owner == "fleet" and new.origin == ("tom" if origin == "tom" else "staff")
+    added_by = ledger.db.execute("SELECT added_by FROM backlog WHERE item_id=?", (new.id,)).fetchone()[0]
+    assert added_by == counted
+    # Work on Tom's backlog item answers him; work on the staff's counts as unprompted.
+    assert ledger.is_unprompted(new, "pitch") == (origin != "tom")
+
+
+async def test_add_backlog_checks_its_arguments_and_repeats(env):
+    _, ledger, _ = env
+    runner, _ = make(env)
+    add = tool(runner, "fleet", item(ledger), "add_backlog")
+    assert (await add({"title": "", "body": "", "owner": ""}))["is_error"]
+    assert (await add({"title": "x", "body": "", "owner": "nobody"}))["is_error"]
+    out = await add({"title": "Pool tank at 91%", "body": "", "owner": ""})
+    assert "repeat of item" in out["content"][0]["text"] and ledger.backlog_of("fleet") == []
+    assert not (await add({"title": "an idea", "body": "", "owner": ""})).get("is_error")
+    assert [i.title for i in ledger.backlog_of("fleet")] == ["an idea"]  # empty owner: the member itself
+
+
+async def test_wake_me_records_one_check_per_item(env):
+    _, ledger, clock = env
+    runner, _ = make(env)
+    iid = item(ledger)
+    wake_me = tool(runner, "fleet", iid, "wake_me")
+    soon = time.strftime("%Y-%m-%d %H:%M", time.localtime(clock.t + 7200))
+    assert not (await wake_me({"at": soon, "check": "did the scrub finish"})).get("is_error")
+    later = time.strftime("%Y-%m-%d %H:%M", time.localtime(clock.t + 86400))
+    assert not (await wake_me({"at": later, "check": "is the pool still under 80%"})).get("is_error")
+    (row,) = ledger.wakes_of("fleet")  # the second replaced the first
+    assert row["note"] == "is the pool still under 80%" and row["item_id"] == iid
+    past = time.strftime("%Y-%m-%d %H:%M", time.localtime(clock.t - 60))
+    far = time.strftime("%Y-%m-%d %H:%M", time.localtime(clock.t + 20 * 86400))
+    for bad in ({"at": past, "check": "x"}, {"at": far, "check": "x"}, {"at": "tomorrow", "check": "x"},
+                {"at": soon, "check": " "}):
+        assert (await wake_me(bad))["is_error"], bad
+    rid = round_item(ledger)
+    assert (await tool(runner, "fleet", rid, "wake_me")({"at": soon, "check": "x"}))["is_error"]
+
+
+def test_a_bare_time_means_the_next_time_the_clock_shows_it():
+    from staff.runner import parse_when
+
+    t = time.localtime(1_800_000_000.0)
+    noon = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 12, 0, 0, 0, 0, -1))
+    assert parse_when("13:30", noon) == noon + 5400
+    assert parse_when("11:00", noon) == time.mktime((t.tm_year, t.tm_mon, t.tm_mday + 1, 11, 0, 0, 0, 0, -1))
+
+
+async def test_a_clock_run_posts_nothing_after_its_hours(env):
+    _, ledger, clock = env
+    room = Room()
+    runner, _ = make(env, room=room)
+    iid = item(ledger, "investigated", origin="tom")
+    state = {"handoff": None, "speak_until": clock.t + 60}
+    say = tool(runner, "fleet", iid, "say", state)
+    assert not (await say({"kind": "chat", "text": "found it"})).get("is_error")
+    clock.t += 60
+    out = await say({"kind": "chat", "text": "and another thing"})
+    assert out["is_error"] and "hold this until tomorrow" in out["content"][0]["text"] and len(room.said) == 1
+    assert any(r["what"] == "held" for r in ledger.history(iid))
+    tools = {t.name: t.handler for t in runner.tools("fleet", iid, state, runner.definition("fleet").staff_tools)}
+    out = await propose(lambda _: tools, iid)
+    assert out["is_error"] and len(room.said) == 1
+
+
+async def test_a_run_the_clock_started_has_the_clocks_budget(env):
+    _, ledger, _ = env
+    runner, q = make(env)
+    await runner.run("fleet", item(ledger), "go", budget_usd=0.50, speak_until=None)
+    assert q.calls[0][1].max_budget_usd == pytest.approx(0.50)
+    await runner.run("fleet", item(ledger), "go")
+    assert q.calls[1][1].max_budget_usd == pytest.approx(0.75)  # per_run_cap_usd, as before

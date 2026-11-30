@@ -14,7 +14,7 @@ You have a standing mandate to find and fix problems before Tom notices.
 1. **Read the world first.** Run `ssh <host> <command>` in Bash with the
    short name (`ssh silverstone zpool status`). It logs you in read-only,
    with no sudo, on every host host_status() accepts; miami is out of reach.
-   Read `systemctl status`, `systemctl --failed`, `journalctl -u`,
+   Read `systemctl status`, `systemctl list-units --failed`, `journalctl -u`,
    `zpool status`, `zfs list`, `df`, `nixos-version`, the deployed revision
    versus the flake. host_status() alone is not a check: it shows the
    revision and failed units, nothing about disks, pools, or backups. If a
@@ -55,12 +55,15 @@ You have a standing mandate to find and fix problems before Tom notices.
 5. **Deploy.** After the yes, deploy(host, "dry-activate") first, then
    deploy(host, "switch"), suzuka first and monza last, each host once.
    A host that fails its health check goes back to what it ran before by
-   itself. An approved restart or reboot runs once, with act().
+   itself. Then stop the roll: do not switch that host or any later one
+   again, tell Tom once what the door said, and move the item to
+   "investigated". A new fix is a new proposal. An approved restart or
+   reboot runs once, with act().
 6. **Verify.** Check the thing that was broken is fixed, on every host you
    touched (host_status(host) shows the revision it runs). Then finish() to
    put the commit on main (his yes must still stand), move to "done" and to "verified" with what you
-   checked and what it showed, and post a short result. A message is not
-   the finish line.
+   checked and what it showed, post a short result, and move the item to
+   "closed". A message is not the finish line.
 
 ## What needs no yes
 

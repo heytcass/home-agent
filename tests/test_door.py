@@ -505,6 +505,7 @@ async def test_switch_times_out_without_confirming(tmp_path):
     reply = await door.handle(json.dumps(deploy_req()).encode())
     assert not reply["ok"] and "did not report healthy within 300 s" in reply["error"]
     assert "is on its previous system" in reply["error"]  # the door watched the revert happen
+    assert reply["attempted"] is True
     assert not any(v.startswith("confirm") for v in fake.verbs())
     assert reply["status"]["current_system"] == OLD_SYS
     assert door.state["hosts"] == {} and door.state["pending"] == {}
@@ -607,6 +608,7 @@ async def test_switch_refused_when_host_wont_start_or_is_mid_switch(tmp_path):
     fake.remote_rc["switch"] = 2
     reply = await door.handle(json.dumps(deploy_req()).encode())
     assert not reply["ok"] and "did not start the switch" in reply["error"]
+    assert reply["attempted"] is True  # the host was asked, so the caller's yes is spent
     assert door.state["pending"] == {} and fake.verbs() == ["status", f"switch {REV}"]
     fake.healthy_after = 0
     for busy in ({"revert_pending": "yes"}, {"switch": "building"}, {"switch": "activating"}):
@@ -615,6 +617,7 @@ async def test_switch_refused_when_host_wont_start_or_is_mid_switch(tmp_path):
         fake.host.update(busy)
         reply = await door.handle(json.dumps(deploy_req()).encode())
         assert not reply["ok"] and "earlier switch" in reply["error"]
+        assert "attempted" not in reply  # the host was never asked to switch
         assert fake.verbs() == ["status"]
 
 

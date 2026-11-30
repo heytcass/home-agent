@@ -26,7 +26,7 @@ _RANK = {FREE: 0, NEEDS_YES: 1, TOM_ONLY: 2}
 
 # Checked against the whole command. First match wins.
 _BASH_RULES: list[tuple[str, str, str]] = [
-    (TOM_ONLY, r"\bsudoers\b|\bvisudo\b|\bsops\b|\bage(-keygen)?\b|/run/secrets|\.claude/settings|members/|staff/policy\.py",
+    (TOM_ONLY, r"\bsudoers\b|\bvisudo\b|\bsops\b|\bage(-keygen)?\b|/run/secrets|\.claude/settings|members/[^/\s]*\.md\b|share/home-staff/members|staff/policy\.py",
      "permissions, secrets, and the staff's own rules are Tom's"),
     (TOM_ONLY, r"(^|[;&|(]\s*)(env|printenv|set)\s*($|[|;&>)])|ANTHROPIC_API_KEY|/proc/\S+/environ|\bsqlite3\b",
      "the staff's own keys and item list are Tom's"),

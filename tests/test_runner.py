@@ -860,6 +860,47 @@ async def test_a_failed_switch_does_not_count_and_urgent_is_the_items(env):
     assert door.asked[-1] == {"op": "flake_update", "host": "suzuka", "item_id": it.id, "urgent": False}
 
 
+async def test_a_switch_that_reached_the_host_and_failed_uses_up_the_yes(env):
+    _, ledger, _ = env
+    tools, door, _ = fleet(env, door=Door(deploy={"ok": False, "attempted": True,
+                                                  "error": "Health check failed; suzuka is on its previous system."}))
+    iid = item(ledger, "investigated", origin="alert")
+    await propose(tools, iid)  # suzuka and monza
+    ledger.approve_scope(iid, TOM)
+    deploy = tools(iid)["deploy"]
+    out = await deploy({"host": "suzuka", "action": "switch"})
+    text = out["content"][0]["text"]
+    assert out["is_error"] and "on its previous system" in text and "Tom's yes is used up" in text
+    assert ledger.get(iid).state == "investigated" and ledger.scope(iid).done_hosts == []
+    asked = len(door.asked)
+    for host in ("suzuka", "monza"):  # no second try on the same host, and no later host
+        out = await deploy({"host": host, "action": "switch"})
+        assert out["is_error"] and "Tom has not said yes" in out["content"][0]["text"]
+    assert len(door.asked) == asked  # the door was not asked again
+
+
+async def test_a_switch_the_door_refused_before_the_host_keeps_the_yes(env):
+    _, ledger, _ = env
+    tools, door, _ = fleet(env, door=Door(deploy={"ok": False, "error": "An earlier switch on suzuka is not finished."}))
+    iid = item(ledger, "investigated", origin="alert")
+    await propose(tools, iid, hosts="suzuka")
+    ledger.approve_scope(iid, TOM)
+    out = await tools(iid)["deploy"]({"host": "suzuka", "action": "switch"})
+    assert out["is_error"] and "used up" not in out["content"][0]["text"]
+    door.replies["deploy"] = {"ok": True}
+    assert not (await tools(iid)["deploy"]({"host": "suzuka", "action": "switch"})).get("is_error")
+
+
+async def test_a_dry_run_that_fails_does_not_use_the_yes(env):
+    _, ledger, _ = env
+    tools, door, _ = fleet(env, door=Door(deploy={"ok": False, "attempted": True, "error": "the build failed"}))
+    iid = item(ledger, "investigated", origin="alert")
+    await propose(tools, iid, hosts="suzuka")
+    ledger.approve_scope(iid, TOM)
+    assert (await tools(iid)["deploy"]({"host": "suzuka", "action": "dry-activate"}))["is_error"]
+    assert ledger.get(iid).state == "approved"
+
+
 async def test_switch_keeps_the_roll_order(env):
     _, ledger, _ = env
     tools, door, _ = fleet(env)
@@ -1178,7 +1219,11 @@ async def test_a_backlog_item_is_toms_only_when_added_while_working_his_request(
     out = await tool(runner, "chief", iid, "add_backlog")(
         {"title": "move the media library", "body": "when there is time", "owner": "fleet"})
     assert not out.get("is_error") and "fleet's backlog" in out["content"][0]["text"]
-    (new,) = ledger.backlog_of("fleet")
+    # Any other member's addition is the staff's, even while it works Tom's request.
+    await tool(runner, "fleet", iid, "add_backlog")({"title": "my own idea", "body": "", "owner": ""})
+    mine = next(i for i in ledger.backlog_of("fleet") if i.title == "my own idea")
+    assert mine.origin == "staff" and ledger.is_unprompted(mine, "pitch")
+    (new,) = (i for i in ledger.backlog_of("fleet") if i.id != mine.id)
     assert new.owner == "fleet" and new.origin == ("tom" if origin == "tom" else "staff")
     added_by = ledger.db.execute("SELECT added_by FROM backlog WHERE item_id=?", (new.id,)).fetchone()[0]
     assert added_by == counted

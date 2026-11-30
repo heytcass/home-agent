@@ -576,8 +576,8 @@ class Runner:
             return item, new
 
         @tool("add_backlog", "Put work that is not on fire on a member's backlog, as a new item. owner: the "
-              "member who will do it (empty for you). The clock starts it when that member is idle. While you "
-              "work something Tom asked for, the item counts as his request.",
+              "member who will do it (empty for you). The clock starts it when that member is idle. Only "
+              "the chief, working something Tom asked for, files it as his request.",
               {"title": str, "body": str, "owner": str})
         async def add_backlog(args):
             title, body = str(args.get("title") or "").strip(), str(args.get("body") or "")
@@ -590,7 +590,8 @@ class Runner:
                 return _err(f"Refused: this run already opened {MAX_OPENED} items. Add the rest in a later run.")
             # Whose request it is comes from the item being worked, never from the member's say-so:
             # only an item Tom opened makes a backlog item his, and so a reply rather than unprompted.
-            origin = "tom" if ledger.get(item_id).origin == "tom" else "staff"
+            # The chief is the one member that takes Tom's requests, so only it can file one for him.
+            origin = "tom" if member == "chief" and ledger.get(item_id).origin == "tom" else "staff"
             item, new = await open_once(title, body, origin)
             if not new:
                 return _ok(f"repeat of item #{item.id} ('{item.state}'); not added again")
@@ -658,7 +659,9 @@ class Runner:
             try:
                 reply = await self.door(request)
             except Exception as e:
-                reply = {"ok": False, "error": f"The door could not be asked ({type(e).__name__})."}
+                # What the door did is unknown, so it counts as attempted.
+                reply = {"ok": False, "error": f"The door could not be asked ({type(e).__name__}).",
+                         "attempted": True}
             asked = " ".join(str(v)[:12] if k == "rev" else str(v) for k, v in request.items()
                              if k in ("op", "host", "action", "unit", "rev", "flake_update"))
             ledger.note(item_id, member, "door", f"{asked}: {'ok' if reply.get('ok') else reply.get('error')}"[:300])
@@ -805,6 +808,16 @@ class Runner:
             reply = await door({"op": "deploy", "host": host, "action": action, "rev": scope.rev, **asked_with(scope)})
             if reply.get("ok") and action == "switch":
                 ledger.mark_done(item_id, host)
+            elif action == "switch" and reply.get("attempted"):
+                # The yes covered one try on each host. A switch that reached the host and
+                # failed used it up: nothing more rolls until Tom approves a new proposal.
+                ledger.clear_approval(item_id)
+                ledger.note(item_id, "frontdesk", "yes spent", f"the switch on {host} failed")
+                with contextlib.suppress(RuleBroken):
+                    ledger.move(item_id, "investigated", "frontdesk", f"the switch on {host} failed")
+                return _err(f"The switch on {host} failed: {reply.get('error')} Tom's yes is used up: no host "
+                            "can be switched again under it. Tell Tom once what the door said. A new fix is "
+                            "a new proposal.")
             return done(reply, f"{action} of {scope.rev[:12]} on {host}: ok")
 
         @tool("act", "Run the approved restart or reboot, once.", {})

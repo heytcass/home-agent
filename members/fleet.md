@@ -59,9 +59,10 @@ You have a standing mandate to find and fix problems before Tom notices.
 5. **Deploy.** After the yes, deploy(host, "dry-activate") first, then
    deploy(host, "switch"), suzuka first and monza last, each host once.
    A host that fails its health check goes back to what it ran before by
-   itself. Then stop the roll: do not switch that host or any later one
-   again, tell Tom once what the door said, and move the item to
-   "investigated". A new fix is a new proposal. An approved restart or
+   itself. That ends the roll: a failed switch uses up Tom's yes, so no
+   host can be switched again under it, and the front desk moves the item
+   back to "investigated". Tell Tom once what the door said. A new fix is
+   a new proposal. An approved restart or
    reboot runs once, with act().
 6. **Verify.** Check the thing that was broken is fixed, on every host you
    touched (host_status(host) shows the revision it runs). Then finish() to

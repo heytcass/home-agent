@@ -49,6 +49,15 @@ def test_env_and_sqlite_are_tom_only(cmd):
     assert policy.check_bash(cmd).level == TOM_ONLY, cmd
 
 
+def test_a_members_definition_is_toms_and_its_work_folder_is_not():
+    for cmd in ("cat members/fleet.md", "sed -i s/a/b/ /srv/home-agent/members/chief.md",
+                "ls /nix/store/abc-home-staff/share/home-staff/members"):
+        assert policy.check_bash(cmd).level == TOM_ONLY, cmd
+    for cmd in ("git -C /var/lib/home-staff/members/fleet/work/flake status",
+                "ls /var/lib/home-staff/members/fleet/work"):
+        assert policy.check_bash(cmd).level == FREE, cmd
+
+
 def test_env_as_a_wrapper_is_not_tom_only():
     assert policy.check_bash("/usr/bin/env python x.py").level != TOM_ONLY
 

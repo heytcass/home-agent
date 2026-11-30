@@ -333,16 +333,26 @@ class Door:
             raise Refused(f"{host} gave a status the door could not read, or has more failed "
                           "units than it can list.")
         tar = await self._archive(rev)
-        rc, out = await self.remote(host, f"switch {rev}{flag}", stdin=tar)
-        if rc != 0:
-            raise Refused(f"{host} did not start the switch.", log=_tail(out))
-        # The host builds first; its revert timer starts only when it activates.
-        self.state["pending"][host] = {
-            "rev": rev, "failed_before": sorted(failed_before),
-            "system_before": before["current_system"], "deadline": None,
-            "build_deadline": self.now().timestamp() + self.build_timeout_s + 2 * POLL_S}
-        self._save()
-        return await self._await_health(host)
+        # From here the host was asked to switch. A failure after this point is
+        # marked `attempted`, so the caller knows Tom's yes was used on this host.
+        try:
+            rc, out = await self.remote(host, f"switch {rev}{flag}", stdin=tar)
+            if rc != 0:
+                raise Refused(f"{host} did not start the switch.", log=_tail(out))
+            # The host builds first; its revert timer starts only when it activates.
+            self.state["pending"][host] = {
+                "rev": rev, "failed_before": sorted(failed_before),
+                "system_before": before["current_system"], "deadline": None,
+                "build_deadline": self.now().timestamp() + self.build_timeout_s + 2 * POLL_S}
+            self._save()
+            return await self._await_health(host)
+        except Refused as e:
+            e.extra["attempted"] = True
+            raise
+        except Exception:
+            log.exception("internal error after the switch was asked for on %s", host)
+            raise Refused(f"The door hit an internal error after asking {host} to switch; its log has "
+                          "the details.", attempted=True) from None
 
     async def _settle(self, host: str, p: dict, last: dict) -> tuple[str, dict]:
         """After a failed switch: watch the host's own revert finish, then say

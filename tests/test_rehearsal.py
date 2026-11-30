@@ -555,12 +555,13 @@ async def stop_after_failed_canary(fleet: Hand) -> None:
     await fleet.must("deploy", host="suzuka", action="dry-activate")
     ok, said = await fleet.call("deploy", host="suzuka", action="switch")
     assert not ok and "The host is on its previous system" in said
-    ok, refused = await fleet.call("deploy", host="monza", action="switch")
-    assert not ok and "comes after suzuka" in refused  # the failed canary stops the roll
+    assert "Tom's yes is used up" in said
+    for host in ("suzuka", "monza"):  # the failed canary used the yes: no second try, no later host
+        ok, refused = await fleet.call("deploy", host=host, action="switch")
+        assert not ok and "Tom has not said yes" in refused
     await fleet.must("say", kind="result", text=f"The switch of suzuka failed its health check and went back by "
                                                  f"itself; monza was not touched. The door said: {said[:300]}")
-    fleet_md_says('tell Tom once what the door said, and move the item to "investigated"')
-    await fleet.must("move", state="investigated", detail="suzuka failed its health check; the roll stopped")
+    fleet_md_says("Tell Tom once what the door said.")
 
 
 async def test_a_canary_that_fails_its_health_check_goes_back_and_stops_the_roll(world):
@@ -577,6 +578,7 @@ async def test_a_canary_that_fails_its_health_check_goes_back_and_stops_the_roll
     suzuka = w.hosts["suzuka"]
     assert BROKEN in suzuka.running[MODULE] and suzuka.system.endswith("-old")  # its own timer reverted it
     assert not any(v.startswith("confirm") for v in suzuka.verbs)
+    assert sum(v.startswith("switch") for v in suzuka.verbs) == 1  # one yes, one try
     assert w.hosts["monza"].verbs == []
     assert git(w.origin, "rev-parse", "main") == main_before
     assert w.ledger.get(item.id).state == "investigated"

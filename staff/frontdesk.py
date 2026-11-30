@@ -1,7 +1,8 @@
 """The front desk: the one always-running piece.
 
 It listens to the room and to existing alerts, keeps the item list, and
-wakes a member only when there is work. It makes no judgment calls about
+wakes a member only when there is work: open items, and the silent work its
+clock starts (backlog, rounds, promised checks; see "the clock" below). It makes no judgment calls about
 the homelab; it only decides which item something belongs to and who is
 woken. Everything that follows is the member's work.
 """
@@ -19,7 +20,7 @@ import aiohttp
 
 from . import policy
 from .config import Config
-from .ledger import APPROVAL_LASTS, AWAITING_TOM, DESK_KEY, Ledger, RuleBroken
+from .ledger import APPROVAL_LASTS, AWAITING_TOM, DESK_KEY, ROUND_KEY, Ledger, RuleBroken, is_round
 
 log = logging.getLogger("frontdesk")
 
@@ -41,6 +42,11 @@ ROUTER_PRICES = {"claude-haiku-5-5": (0.10, 0.50)}
 UNKNOWN_PRICE = (5.00, 25.00)  # a model not listed is counted high: the cap must err toward stopping early
 
 
+def _cents(usd: float) -> float:
+    """Money compared in cents, so 60% of $3.00 is $1.80 and not 1.7999..."""
+    return round(usd * 100, 6)
+
+
 def strip_marks(emoji: str) -> str:
     """Drop skin-tone and variation marks so 👍🏽 reads as 👍."""
     return re.sub("[\U0001f3fb-\U0001f3ff️]", "", emoji)
@@ -54,6 +60,8 @@ class FrontDesk:
         self.queue: asyncio.Queue[tuple[str, int, str]] = asyncio.Queue()
         self.busy: set[int] = set()  # items being worked right now
         self.pending: dict[int, list[str]] = {}  # things said while the item was busy
+        self.clock_jobs: dict[int, dict] = {}  # item -> what the clock gave the run it queued
+        self.clock_busy: set[int] = set()  # clock-started runs queued or running: at most one
 
     # -- what comes in -------------------------------------------------------
 
@@ -292,10 +300,24 @@ class FrontDesk:
                     self.wake(item_id, "\n\n".join(more))
 
     async def _work(self, member: str, item_id: int, prompt: str) -> None:
+        job = self.clock_jobs.pop(item_id, None)
+        try:
+            await self._run(member, item_id, prompt, job)
+        finally:
+            if job is not None:
+                self.clock_busy.discard(item_id)  # a failed run must not stop the clock
+                if job["kind"] == "round":
+                    self.ledger.end_round(item_id)
+
+    async def _run(self, member: str, item_id: int, prompt: str, job: dict | None) -> None:
         self.ledger.note(item_id, "frontdesk", "woken", member)
         await self._quietly(self.room.typing(member, True))
         try:
-            result = await self.runner.run(member, item_id, prompt)
+            if job is None:
+                result = await self.runner.run(member, item_id, prompt)
+            else:
+                result = await self.runner.run(member, item_id, prompt, budget_usd=job["budget_usd"],
+                                               speak_until=job["speak_until"])
         finally:
             await self._quietly(self.room.typing(member, False))
         if not result.ok:
@@ -306,6 +328,11 @@ class FrontDesk:
         if result.handoff and result.handoff != member:
             if self._noted(item_id, "assigned", 86400, by_staff=True) > MAX_HANDOFFS_PER_DAY:
                 self.ledger.note(item_id, "frontdesk", "handoff held", "passed around too often today")
+                return
+            if job is not None:
+                # Work the clock started stays under the clock's hours and limits: the new
+                # owner gets it from its backlog, or from tend, not from a run started here.
+                self.ledger.note(item_id, "frontdesk", "handoff waits", "the clock started this run")
                 return
             self.pending.setdefault(item_id, []).append(
                 f"{member} handed this item to you. Read its log and take it from here."
@@ -331,12 +358,13 @@ class FrontDesk:
     async def tend(self) -> None:
         """Look at open items. Nothing here sends a message because a timer fired:
         an item gets one reminder if Tom has not answered, and an owner is woken
-        if work is owed and nobody is on it."""
+        if work is owed and nobody is on it. Backlog items and rounds are the
+        clock's (tick), so they stay under its hours and limits."""
         now = self.now()
         hour = time.localtime(now).tm_hour
         quiet = hour >= QUIET[0] or hour < QUIET[1]
         for item in self.ledger.open_items():
-            if item.id in self.busy:
+            if item.id in self.busy or is_round(item):  # a round is the clock's, start to end
                 continue
             try:  # one bad item must not stop the rest from being looked at
                 await self._tend_one(item, now, quiet)
@@ -363,6 +391,8 @@ class FrontDesk:
                 # "noticed" counts too: a member that answered and forgot to move the item still answered.
                 if now - item.updated_ts > ANSWERED_KEPT:
                     self.ledger.move(item.id, "shelved", "frontdesk", "answered, and nothing more came")
+            elif self.ledger.on_backlog(item.id):
+                return  # the clock works the backlog, within its own hours and limits
             elif self._noted(item.id, "held", 86400) and self._last(item.id, "held") >= self._day_start(now):
                 return  # its message is held until tomorrow; another run today would only be refused again
             elif self._noted(item.id, "woken", 86400) < MAX_WAKES_PER_DAY:
@@ -406,6 +436,179 @@ class FrontDesk:
                 log.exception("tend failed")
             await asyncio.sleep(every)
 
+    # -- the clock -----------------------------------------------------------
+    # The clock may start silent work, never a message. It starts one run at a
+    # time, only inside its hours, only for a member that is idle, and only
+    # while the day's spend leaves reactive work its share of the cap. Whether
+    # a run may then speak is decided where every message is: check_send.
+
+    def _clock_hours(self, now: float) -> tuple[float, float]:
+        t = time.localtime(now)
+
+        def at(hour: int) -> float:
+            return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, hour, 0, 0, 0, 0, -1))
+
+        return at(self.cfg.clock_start_hour), at(self.cfg.clock_end_hour)
+
+    def _idle(self, member: str) -> bool:
+        """No run of this member is queued or running."""
+        return not any((self.ledger.get(i).owner or "chief") == member for i in self.busy)
+
+    def _affords(self, budget: float) -> bool:
+        """Would a run with this budget keep the day inside the clock's share of the cap?
+        Runs in flight count at what they may still spend, so reactive work keeps the rest."""
+        in_flight = sum(getattr(self.runner, "reserved", {}).values())
+        share = self.cfg.clock_share * self.cfg.daily_cap_usd
+        left = self.ledger.budget_left(self.cfg.daily_cap_usd, self.cfg.monthly_cap_usd) - in_flight
+        within_share = _cents(self.ledger.spent_today() + in_flight + budget) <= _cents(share)
+        return within_share and _cents(left) >= _cents(budget)
+
+    def _held_today(self, item_id: int, now: float) -> bool:
+        return self._last(item_id, "held") >= self._day_start(now)
+
+    async def tick(self) -> None:
+        """One look by the clock. Starts at most one run."""
+        now = self.now()
+        for item in self.ledger.open_items():
+            if is_round(item) and item.id not in self.busy:
+                self.ledger.end_round(item.id)  # left open by a restart in the middle of it
+        start, end = self._clock_hours(now)
+        if not start <= now < end or self.clock_busy:
+            return
+        for start_one in self._clock_candidates(now):
+            try:  # one bad candidate must not stop the rest
+                if start_one(end):
+                    return
+            except Exception:
+                log.exception("the clock could not start a run")
+
+    def _clock_candidates(self, now: float):
+        """What the clock could start, most owed first: checks members promised Tom,
+        then rounds, then backlog. Each yields a function that starts it, or says no."""
+        for wake in self.ledger.due_wakes():
+            yield lambda end, w=wake: self._start_wake(w, end)
+        for member in sorted(self.cfg.members):
+            for slot in self._due_rounds(member, now):
+                yield lambda end, m=member, s=slot: self._start_round(m, s, end)
+        for member in sorted(self.cfg.members):
+            yield lambda end, m=member: self._start_backlog(m, now, end)
+
+    def _clock_start(self, kind: str, member: str, item_id: int, prompt: str, budget: float, end: float,
+                     slot: str = "") -> bool:
+        # Written down before it is queued, so a restart never runs it twice.
+        self.ledger.clock_started(member, kind, item_id, slot)
+        self.clock_busy.add(item_id)
+        self.clock_jobs[item_id] = {"kind": kind, "budget_usd": budget, "speak_until": end}
+        self.wake(item_id, prompt)
+        return True
+
+    def _start_wake(self, wake, end: float) -> bool:
+        item = self.ledger.get(wake["item_id"])
+        if item.state in ("dropped", "shelved"):  # Tom said no, or never answered: the check is moot
+            self.ledger.wake_started(wake["id"])
+            self.ledger.note(item.id, "frontdesk", "wake lapsed", item.state)
+            return False
+        member, budget = item.owner or "chief", self.cfg.wake_budget_usd
+        if item.id in self.busy or not self._idle(member) or not self._affords(budget):
+            return False
+        if self.ledger.clock_runs_today(member, ("backlog", "wake")) >= self.cfg.clock_runs_per_day:
+            return False
+        self.ledger.wake_started(wake["id"])
+        prompt = (f"The clock woke you, as you asked, to check this on item #{item.id}:\n\n{wake['note']}\n\n"
+                  "Check it now. If you told Tom you would report back, give him the result in one line. "
+                  "Otherwise speak only if what you found earns his time. If it needs another look later, "
+                  "call wake_me() again.")
+        return self._clock_start("wake", member, item.id, prompt, budget, end)
+
+    def _due_rounds(self, member: str, now: float) -> list[str]:
+        """Today's round slots for this member that are due and have not run."""
+        t = time.localtime(now)
+        due = []
+        for hm in sorted(self.cfg.members[member].rounds):
+            try:
+                hour, minute = (int(n) for n in hm.split(":"))
+            except ValueError:  # the module checks the format; a hand-written config may not
+                log.warning("round time %r of %s is not HH:MM", hm, member)
+                continue
+            at = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, hour, minute, 0, 0, 0, -1))
+            slot = time.strftime("%Y-%m-%d ", t) + f"{hour:02d}:{minute:02d}"
+            if now >= at and not self.ledger.round_ran(member, slot):
+                due.append(slot)
+        return due
+
+    def _start_round(self, member: str, slot: str, end: float) -> bool:
+        budget = self.cfg.round_budget_usd
+        if not self._idle(member) or not self._affords(budget):
+            return False
+        checklist = self.runner.definition(member).rounds
+        if not checklist:
+            return False  # rounds are set for it, but its definition has no checklist to walk
+        item, _ = self.ledger.open(f"{member}'s round, {slot}", "staff", "frontdesk",
+                                   alert_key=f"{ROUND_KEY}{member}/{slot}")
+        self.ledger.assign(item.id, member, "frontdesk")
+        prompt = (
+            f"This is your round ({slot}). Nobody asked for it and nothing is known to be wrong: walk "
+            f"this checklist, reading only.\n\n{checklist}\n\n{self._round_context(member)}\n\n"
+            "For each real finding that no open item already covers, call open_item() once, with what you "
+            "saw in the body: the command and the lines that showed it. It goes on your backlog and is "
+            "worked in a later run. Do not say anything: say() is refused on a round, and a round that "
+            "finds nothing ends with nothing."
+        )
+        return self._clock_start("round", member, item.id, prompt, budget, end, slot)
+
+    def _round_context(self, member: str) -> str:
+        """What a round must not say again, and what it should check still holds."""
+        def rows(items):
+            return "\n".join(f"#{i.id} [{i.state}] {i.owner or '-'}: {i.title}" for i in items)[:3000] or "(none)"
+
+        week = self.now() - 7 * 86400
+        wakes = "\n".join(f"#{w['item_id']} at {time.strftime('%Y-%m-%d %H:%M', time.localtime(w['due_ts']))}: "
+                          f"{w['note']}" for w in self.ledger.wakes_of(member))[:1500] or "(none)"
+        return (f"Open items right now (none of these is a finding):\n"
+                f"{rows(i for i in self.ledger.open_items() if not is_round(i))}\n\n"
+                f"Your items finished in the last week:\n{rows(self.ledger.finished_of(member, week))}\n\n"
+                f"Checks you already set with wake_me():\n{wakes}")
+
+    def _start_backlog(self, member: str, now: float, end: float) -> bool:
+        budget = self.cfg.backlog_budget_usd
+        if not self._idle(member) or not self._affords(budget):
+            return False
+        if self.ledger.clock_runs_today(member, ("backlog", "wake")) >= self.cfg.clock_runs_per_day:
+            return False
+        item = next((i for i in self.ledger.backlog_of(member) if self._backlog_ready(i, member, now)), None)
+        if item is None:
+            return False
+        if item.origin == "tom":
+            whose = "Tom put this on your backlog: it is his request, so tell him when you have something for him."
+        else:
+            whose = ("The staff put this on the backlog, not Tom: your first message on it is the day's one "
+                     "unprompted item, so send it only if it earns that.")
+        prompt = (
+            f"The clock started this run: you are idle, and this is the next item on your backlog. {whose} "
+            "Nothing is on fire. Take the next step in the item's flow: investigate, then pitch or propose, "
+            "or ask with your best guess. Speak only if you found or finished something worth Tom's time; "
+            "otherwise record what you found with move() and stop. The clock brings you back for the next step."
+        )
+        return self._clock_start("backlog", member, item.id, prompt, budget, end)
+
+    def _backlog_ready(self, item, member: str, now: float) -> bool:
+        """Is this backlog item the clock's to pick up now? Never one waiting on Tom."""
+        if item.id in self.busy or item.state not in WORK_OWED:
+            return False
+        if item.state in ("noticed", "investigated") and self._member_spoke_last(item):
+            return False  # the member answered and it is Tom's turn
+        if self._held_today(item.id, now):
+            return False  # its message is held until tomorrow
+        return not self.ledger.clock_runs_today(member, ("backlog",), item.id)  # once a day each
+
+    async def clock_forever(self, every: float = 60) -> None:
+        while True:
+            try:
+                await self.tick()
+            except Exception:
+                log.exception("clock tick failed")
+            await asyncio.sleep(every)
+
     @staticmethod
     async def _quietly(coro) -> None:
         try:
@@ -442,6 +645,7 @@ async def amain() -> None:
             desk.worker(),
             desk.worker(),
             desk.tend_forever(),
+            desk.clock_forever(),
         )
     finally:
         await local.close()

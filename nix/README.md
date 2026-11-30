@@ -94,6 +94,20 @@ merged into the front desk's `config.toml`), `relay.port` (`8377`),
 `door.nightEndHour` (`7`), `door.revertAfter` (`300`), `door.buildTimeout`
 (`3600`), `package` (this flake's own).
 
+The clock (ARCHITECTURE.md, "The clock"), which starts silent work and
+never a message: `clock.startHour` (`8`) and `clock.endHour` (`21`), the
+local hours in which it starts work and after which its runs post nothing;
+`clock.shareOfDailyCap` (`0.6`), the share of `dailyCapUsd` it may bring
+the day's spend to; `clock.runsPerDay` (`2`), backlog and follow-through
+runs per member per day; `clock.backlogBudgetUsd` (`1.0`),
+`clock.roundBudgetUsd` (`0.5`), and `clock.followUpBudgetUsd` (`0.5`), the
+budget of each run. Per member, `members.<name>.rounds` (`[ "09:00" ]`):
+the local times of its rounds. A member gets rounds only if its definition
+has a `## Rounds` checklist (fleet has one, the chief does not); `[ ]`
+turns them off. The module refuses a `startHour` that is not before
+`endHour`, and a budget larger than `shareOfDailyCap` times `dailyCapUsd`
+(such a run could never start).
+
 Things to know:
 
 - The names in `door.hosts` must be names in `ROLL_ORDER` in

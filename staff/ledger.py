@@ -46,6 +46,8 @@ EXEMPT_KINDS = {"reminder", "system", "intake"}
 QUIET_AFTER_NO = 7 * 86400
 APPROVAL_LASTS = 24 * 3600  # a yes that was not used in a day has to be asked for again
 DESK_KEY = "frontdesk/desk/notices"
+ROUND_KEY = "clock/round/"  # alert_key prefix of the item a round runs on
+CLOCK_KINDS = ("backlog", "round", "wake")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
@@ -99,6 +101,28 @@ CREATE TABLE IF NOT EXISTS scopes (
   event_id TEXT,                   -- the proposal message Tom's yes must be on
   approved_ts REAL,                -- when Tom said yes on that message; NULL: no yes, or taken back
   set_ts REAL NOT NULL
+);
+-- The clock (frontdesk.py, "the clock"). It may start silent work, never a message.
+CREATE TABLE IF NOT EXISTS backlog (
+  item_id INTEGER PRIMARY KEY REFERENCES items(id),
+  added_by TEXT NOT NULL,          -- 'tom', or the member that put it there
+  ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS wakes (
+  id INTEGER PRIMARY KEY,
+  item_id INTEGER NOT NULL REFERENCES items(id),
+  member TEXT NOT NULL,
+  due_ts REAL NOT NULL,
+  note TEXT NOT NULL,              -- what the member said it would check
+  started_ts REAL                  -- NULL until the clock started it (or let it lapse)
+);
+CREATE TABLE IF NOT EXISTS clock_runs (
+  id INTEGER PRIMARY KEY,
+  ts REAL NOT NULL,
+  member TEXT NOT NULL,
+  kind TEXT NOT NULL,              -- backlog | round | wake
+  item_id INTEGER,
+  slot TEXT NOT NULL DEFAULT ''    -- round: 'YYYY-MM-DD HH:MM', so one slot runs once
 );
 """
 
@@ -164,6 +188,10 @@ def cosine(a: list[float], b: list[float]) -> float:
 def _day_start(now: float) -> float:
     t = time.localtime(now)
     return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def is_round(item: Item) -> bool:
+    return (item.alert_key or "").startswith(ROUND_KEY)
 
 
 def _month_start(now: float) -> float:
@@ -427,6 +455,9 @@ class Ledger:
         Raises RuleBroken if today's unprompted item was already sent.
         """
         item = self.get(item_id)
+        if is_round(item):
+            # A round speaks only through the items it opens, so one that finds nothing says nothing.
+            raise RuleBroken("a round says nothing on its own item; open_item() each real finding")
         unprompted = self.is_unprompted(item, kind)
         if unprompted and not self.may_send_unprompted():
             raise RuleBroken("today's one unprompted item was already sent; hold this until tomorrow")
@@ -522,6 +553,94 @@ class Ledger:
 
     def mark_reminded(self, item_id: int) -> None:
         self._set(item_id, reminded_ts=self.now())
+
+    # -- the clock -----------------------------------------------------------
+    # Everything the clock knows lives here, so a restart of the front desk
+    # neither forgets a promise nor runs the same thing twice.
+
+    def add_backlog(self, item_id: int, by: str) -> None:
+        """Put an item on its owner's backlog. `by` is 'tom' or the member that added it."""
+        self.db.execute("INSERT OR IGNORE INTO backlog(item_id, added_by, ts) VALUES (?,?,?)",
+                        (item_id, by, self.now()))
+        self.db.commit()
+        self.note(item_id, by, "backlog", "")
+
+    def on_backlog(self, item_id: int) -> bool:
+        return self.db.execute("SELECT 1 FROM backlog WHERE item_id=?", (item_id,)).fetchone() is not None
+
+    def backlog_of(self, member: str) -> list[Item]:
+        """The member's open backlog items, Tom's before the staff's, oldest first."""
+        marks = ",".join("?" * len(OPEN_STATES))
+        rows = self.db.execute(
+            f"SELECT items.* FROM backlog JOIN items ON items.id=backlog.item_id"
+            f" WHERE items.owner=? AND items.state IN ({marks})"
+            " ORDER BY backlog.added_by!='tom', backlog.ts, items.id",
+            (member, *sorted(OPEN_STATES)),
+        )
+        return [self._item(r) for r in rows]
+
+    def wake_at(self, item_id: int, member: str, due_ts: float, note: str) -> None:
+        """Wake `member` on this item at `due_ts`. One promise per item: a new one replaces it."""
+        self.db.execute("DELETE FROM wakes WHERE item_id=? AND started_ts IS NULL", (item_id,))
+        self.db.execute("INSERT INTO wakes(item_id, member, due_ts, note) VALUES (?,?,?,?)",
+                        (item_id, member, due_ts, note))
+        self.db.commit()
+        self.note(item_id, member, "wake set", time.strftime("%Y-%m-%d %H:%M", time.localtime(due_ts)))
+
+    def due_wakes(self) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT * FROM wakes WHERE started_ts IS NULL AND due_ts<=? ORDER BY due_ts, id", (self.now(),)
+        ).fetchall()
+
+    def wakes_of(self, member: str) -> list[sqlite3.Row]:
+        return self.db.execute("SELECT * FROM wakes WHERE member=? AND started_ts IS NULL ORDER BY due_ts",
+                               (member,)).fetchall()
+
+    def finished_of(self, member: str, since: float) -> list[Item]:
+        """The member's items that ended well since then: what a round checks still holds."""
+        rows = self.db.execute(
+            "SELECT * FROM items WHERE owner=? AND state IN ('done','verified','closed') AND updated_ts>=?"
+            " AND COALESCE(alert_key,'') NOT LIKE ? ORDER BY id",
+            (member, since, ROUND_KEY + "%"),
+        )
+        return [self._item(r) for r in rows]
+
+    def wake_started(self, wake_id: int) -> None:
+        self.db.execute("UPDATE wakes SET started_ts=? WHERE id=?", (self.now(), wake_id))
+        self.db.commit()
+
+    def clock_started(self, member: str, kind: str, item_id: int | None, slot: str = "") -> None:
+        """Written before the run is queued: a restart after this never runs it again."""
+        if kind not in CLOCK_KINDS:
+            raise ValueError(kind)
+        self.db.execute("INSERT INTO clock_runs(ts, member, kind, item_id, slot) VALUES (?,?,?,?,?)",
+                        (self.now(), member, kind, item_id, slot))
+        self.db.commit()
+        if item_id is not None:
+            self.note(item_id, "frontdesk", "clock", kind)
+
+    def clock_runs_today(self, member: str, kinds: tuple[str, ...], item_id: int | None = None) -> int:
+        marks = ",".join("?" * len(kinds))
+        sql = f"SELECT COUNT(*) FROM clock_runs WHERE member=? AND kind IN ({marks}) AND ts>=?"
+        args: list = [member, *kinds, _day_start(self.now())]
+        if item_id is not None:
+            sql += " AND item_id=?"
+            args.append(item_id)
+        return self.db.execute(sql, args).fetchone()[0]
+
+    def round_ran(self, member: str, slot: str) -> bool:
+        return self.db.execute("SELECT 1 FROM clock_runs WHERE member=? AND kind='round' AND slot=?",
+                               (member, slot)).fetchone() is not None
+
+    def end_round(self, item_id: int) -> None:
+        """Close the item a round ran on. It never carried a message (check_send refuses
+        one), so nothing is left open and nothing waits on Tom."""
+        item = self.get(item_id)
+        if not is_round(item):
+            raise RuleBroken(f"item {item_id} is not a round")
+        if item.is_open:
+            self._set(item_id, state="closed")
+            self.note(item_id, "frontdesk", "-> closed", "round finished")
 
     # -- money ---------------------------------------------------------------
 

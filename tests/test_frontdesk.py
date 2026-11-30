@@ -48,11 +48,17 @@ class Result:
 
 class FakeRunner:
     def __init__(self):
-        self.runs, self.result = [], Result()
+        self.runs, self.result, self.options = [], Result(), []
+        self.reserved = {}  # budget promised to runs in flight, as the real runner keeps it
+        self.rounds = {"fleet": "1. Backups.\n2. Disks."}
 
-    async def run(self, member, item_id, prompt):
+    async def run(self, member, item_id, prompt, **options):
         self.runs.append((member, item_id, prompt))
+        self.options.append(options)
         return self.result
+
+    def definition(self, member):
+        return SimpleNamespace(rounds=self.rounds.get(member, ""))
 
 
 class FakeLocal:
@@ -840,3 +846,283 @@ async def test_an_alert_from_a_box_goes_straight_to_fleet(desk, routed, host, ow
     await desk.on_alert(a)
     await drain(desk)
     assert [r[0] for r in desk.runner.runs] == [owner]
+
+
+# -- the clock -------------------------------------------------------------------
+
+
+def on_backlog(desk, title="tidy the old snapshots", owner="fleet", by="tom"):
+    """An item on `owner`'s backlog, put there by Tom or by a member. -> item id"""
+    item, _ = desk.ledger.open(title, "tom" if by == "tom" else "staff", by)
+    desk.ledger.assign(item.id, owner, "chief")
+    desk.ledger.add_backlog(item.id, by)
+    return item.id
+
+
+async def ticks(desk, n=1):
+    """Let the clock look `n` times, running whatever it starts."""
+    for _ in range(n):
+        await desk.tick()
+        await drain(desk)
+
+
+def day_end(desk):
+    t = time.localtime(desk.clock.t)
+    return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 21, 0, 0, 0, 0, -1))
+
+
+@pytest.mark.parametrize("hour, started", [(7, False), (8, True), (20, True), (21, False), (3, False)])
+async def test_the_clock_starts_work_only_inside_its_hours(desk, hour, started):
+    on_backlog(desk)
+    at(desk, hour)
+    await ticks(desk)
+    assert len(desk.runner.runs) == (1 if started else 0)
+
+
+async def test_an_idle_owner_is_started_on_its_backlog_with_the_clocks_budget_and_hours(desk):
+    iid = on_backlog(desk)
+    at(desk, 10)
+    await ticks(desk)
+    (member, item_id, prompt), = desk.runner.runs
+    assert (member, item_id) == ("fleet", iid) and "backlog" in prompt and "his request" in prompt
+    assert desk.runner.options == [{"budget_usd": 1.00, "speak_until": day_end(desk)}]
+    assert desk.clock_busy == set() and desk.clock_jobs == {}
+
+
+async def test_toms_backlog_comes_before_the_staffs(desk):
+    staff = on_backlog(desk, "an idea of fleet's", by="fleet")
+    toms = on_backlog(desk, "something Tom wants")
+    at(desk, 10)
+    await ticks(desk, 2)
+    assert [r[1] for r in desk.runner.runs] == [toms, staff]
+    assert "unprompted" in desk.runner.runs[1][2]  # the staff's own idea is told it counts
+
+
+@pytest.mark.parametrize("state", ["pitched", "waiting", "proposed"])
+async def test_a_backlog_item_waiting_on_tom_is_not_picked_up_again(desk, state):
+    iid = on_backlog(desk)
+    desk.ledger.move(iid, "investigated", "fleet")
+    desk.ledger.move(iid, state, "fleet")
+    at(desk, 10)
+    await ticks(desk, 3)
+    assert desk.runner.runs == []
+
+
+async def test_a_backlog_item_the_member_answered_waits_for_tom(desk):
+    iid = on_backlog(desk)
+    desk.ledger.record_message("$f1", iid, "@fleet:example.org", "chat")
+    at(desk, 10)
+    await ticks(desk)
+    assert desk.runner.runs == []
+
+
+async def test_the_clock_does_not_start_a_member_that_is_already_running(desk):
+    on_backlog(desk)
+    other, _ = desk.ledger.open("something else", "tom", TOM)
+    desk.ledger.assign(other.id, "fleet", "frontdesk")
+    desk.busy.add(other.id)  # fleet's run on it is in flight
+    at(desk, 10)
+    await desk.tick()
+    assert desk.queue.empty()
+    desk.busy.discard(other.id)
+    await desk.tick()
+    assert not desk.queue.empty()
+
+
+async def test_the_clock_starts_one_run_at_a_time(desk):
+    on_backlog(desk)
+    on_backlog(desk, "chief's own idea", owner="chief", by="chief")
+    at(desk, 10)
+    await desk.tick()
+    await desk.tick()
+    assert desk.queue.qsize() == 1
+    await drain(desk)
+    await desk.tick()
+    assert desk.queue.qsize() == 1
+
+
+@pytest.mark.parametrize("spent, in_flight, started", [(0.80, 0.0, True), (0.81, 0.0, False), (0.0, 0.81, False)])
+async def test_the_clock_leaves_reactive_work_its_share_of_the_cap(desk, spent, in_flight, started):
+    # 60% of $3.00 is $1.80, and a backlog run may take $1.00 of it.
+    on_backlog(desk)
+    at(desk, 10)
+    desk.ledger.record_spend("chief", "m", spent)
+    desk.runner.reserved = {1: in_flight}
+    await ticks(desk)
+    assert len(desk.runner.runs) == (1 if started else 0)
+
+
+async def test_the_clock_starts_nothing_the_month_cannot_pay_for(desk):
+    on_backlog(desk)
+    desk.cfg.monthly_cap_usd = 0.90
+    at(desk, 10)
+    await ticks(desk)
+    assert desk.runner.runs == []
+
+
+async def test_a_member_gets_two_clock_runs_a_day_and_each_item_one(desk):
+    ids = [on_backlog(desk, f"job {n}") for n in range(3)]
+    at(desk, 9)
+    await ticks(desk, 5)
+    assert [r[1] for r in desk.runner.runs] == ids[:2]
+    at(desk, 9, days=1)
+    await ticks(desk, 5)
+    assert [r[1] for r in desk.runner.runs] == [*ids[:2], ids[0], ids[1]]  # oldest first again, two a day
+
+
+async def test_a_held_backlog_item_waits_for_tomorrow(desk):
+    iid = on_backlog(desk, by="fleet")
+    at(desk, 9)
+    desk.ledger.note(iid, "fleet", "held", "today's one unprompted item was already sent")
+    await ticks(desk)
+    assert desk.runner.runs == []
+
+
+async def test_tend_leaves_a_backlog_item_to_the_clock(desk):
+    at(desk, 12)
+    on_backlog(desk)
+    plain, _ = desk.ledger.open("not on the backlog", "tom", TOM)
+    desk.ledger.assign(plain.id, "fleet", "frontdesk")
+    desk.clock.t += 31 * 60
+    await desk.tend()
+    await drain(desk)
+    assert [r[1] for r in desk.runner.runs] == [plain.id]
+
+
+async def test_a_failing_run_does_not_stop_the_clock(desk):
+    first, second = on_backlog(desk, "one"), on_backlog(desk, "two")
+    calls = []
+
+    async def run(member, item_id, prompt, **options):
+        calls.append(item_id)
+        raise RuntimeError("worker died")
+
+    desk.runner.run = run
+    at(desk, 10)
+    for _ in range(2):
+        await desk.tick()
+        member, item_id, prompt = desk.queue.get_nowait()
+        with pytest.raises(RuntimeError):
+            await desk._work(member, item_id, prompt)
+        desk.busy.discard(item_id)
+    assert calls == [first, second] and desk.clock_busy == set()
+
+
+async def test_a_restart_does_not_run_anything_twice(desk):
+    desk.cfg.members["fleet"].rounds = ["09:00"]
+    on_backlog(desk)
+    at(desk, 9)
+    await desk.tick()  # the round is queued, then the front desk stops before running it
+    again = FrontDesk(desk.cfg, desk.ledger, desk.room, desk.runner, desk.local, clock=desk.clock)
+    await ticks(again, 4)
+    kinds = [r["kind"] for r in desk.ledger.db.execute("SELECT kind FROM clock_runs ORDER BY id")]
+    assert kinds == ["round", "backlog"]  # the round is not run again; the backlog run is
+    assert [i for i in desk.ledger.open_items() if (i.alert_key or "").startswith("clock/")] == []
+
+
+async def test_a_round_runs_once_at_its_time_and_leaves_nothing_open(desk):
+    desk.cfg.members["fleet"].rounds = ["09:30"]
+    at(desk, 9)
+    await ticks(desk)
+    assert desk.runner.runs == []
+    desk.clock.t += 30 * 60
+    await ticks(desk, 3)
+    (member, item_id, prompt), = desk.runner.runs
+    assert member == "fleet" and "1. Backups." in prompt and "round" in prompt
+    assert desk.runner.options == [{"budget_usd": 0.50, "speak_until": day_end(desk)}]
+    assert desk.ledger.get(item_id).state == "closed" and desk.room.said == []
+    at(desk, 9, days=1)
+    desk.clock.t += 30 * 60
+    await ticks(desk)
+    assert len(desk.runner.runs) == 2  # the next day's round
+
+
+async def test_a_round_set_before_the_clocks_hours_runs_when_they_start(desk):
+    desk.cfg.members["fleet"].rounds = ["06:00"]
+    at(desk, 7)
+    await ticks(desk)
+    assert desk.runner.runs == []
+    at(desk, 8)
+    await ticks(desk)
+    assert len(desk.runner.runs) == 1
+
+
+async def test_a_member_with_no_rounds_set_or_no_checklist_gets_none(desk):
+    desk.cfg.members["chief"].rounds = ["09:00"]  # set, but the chief has no checklist
+    at(desk, 10)
+    await ticks(desk, 2)
+    assert desk.runner.runs == []  # and fleet has a checklist but no rounds set
+
+
+async def test_a_round_is_told_what_is_already_open(desk):
+    desk.cfg.members["fleet"].rounds = ["09:00"]
+    await desk.on_alert(alert())
+    await drain(desk)
+    at(desk, 9)
+    await ticks(desk)
+    assert "pool tank at 91%" in desk.runner.runs[-1][2]
+
+
+async def test_a_round_left_open_by_a_restart_is_closed_not_worked(desk):
+    item, _ = desk.ledger.open("fleet's round", "staff", "frontdesk", alert_key="clock/round/fleet/x")
+    desk.ledger.assign(item.id, "fleet", "frontdesk")
+    at(desk, 23)
+    desk.clock.t += 3600
+    await desk.tend()
+    await drain(desk)
+    await desk.tick()
+    assert desk.ledger.get(item.id).state == "closed" and desk.runner.runs == []
+
+
+async def test_a_promised_check_runs_at_its_time_with_what_was_promised(desk):
+    item, _ = desk.ledger.open("backups on spa", "tom", TOM)
+    desk.ledger.assign(item.id, "fleet", "frontdesk")
+    at(desk, 10)
+    desk.ledger.wake_at(item.id, "fleet", desk.clock.t + 3600, "did tonight's spa backup run")
+    await ticks(desk)
+    assert desk.runner.runs == []
+    desk.clock.t += 3600
+    await ticks(desk, 2)
+    (member, item_id, prompt), = desk.runner.runs
+    assert (member, item_id) == ("fleet", item.id) and "did tonight's spa backup run" in prompt
+    assert desk.runner.options == [{"budget_usd": 0.50, "speak_until": day_end(desk)}]
+
+
+async def test_a_check_promised_for_the_night_runs_in_the_morning(desk):
+    item, _ = desk.ledger.open("backups on spa", "tom", TOM)
+    desk.ledger.assign(item.id, "fleet", "frontdesk")
+    at(desk, 20)
+    desk.ledger.wake_at(item.id, "fleet", desk.clock.t + 3 * 3600, "check it")
+    at(desk, 23)
+    await ticks(desk)
+    assert desk.runner.runs == []
+    at(desk, 8, days=1)
+    await ticks(desk)
+    assert len(desk.runner.runs) == 1
+
+
+async def test_a_check_on_a_dropped_item_lapses(desk):
+    item, _ = desk.ledger.open("backups on spa", "tom", TOM)
+    desk.ledger.assign(item.id, "fleet", "frontdesk")
+    at(desk, 10)
+    desk.ledger.wake_at(item.id, "fleet", desk.clock.t + 60, "check it")
+    desk.ledger.move(item.id, "dropped", TOM)
+    desk.clock.t += 60
+    await ticks(desk, 2)
+    assert desk.runner.runs == [] and desk.ledger.due_wakes() == []
+
+
+async def test_a_handoff_from_a_clock_run_waits_for_the_clock(desk):
+    iid = on_backlog(desk)
+
+    async def run(member, item_id, prompt, **options):
+        desk.runner.runs.append((member, item_id, prompt))
+        desk.ledger.assign(item_id, "chief", member)
+        return Result(handoff="chief")
+
+    desk.runner.run = run
+    at(desk, 10)
+    await ticks(desk)
+    assert [r[0] for r in desk.runner.runs] == ["fleet"]  # nothing started for chief outside the clock
+    await ticks(desk)
+    assert desk.runner.runs[1][:2] == ("chief", iid)  # the chief's own backlog turn

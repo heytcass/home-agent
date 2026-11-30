@@ -291,3 +291,73 @@ def test_work_still_closes_only_after_a_check(ledger):
     ledger.move(item.id, "done", "fleet")
     with pytest.raises(RuleBroken):
         ledger.move(item.id, "closed", "fleet", "it is fine")
+
+
+# -- the clock -------------------------------------------------------------------
+
+
+def test_the_backlog_lists_toms_items_first_then_the_oldest(ledger, clock):
+    ids = []
+    for title, origin, by in (("fleet idea", "staff", "fleet"), ("tom one", "tom", "tom"), ("tom two", "tom", "tom")):
+        item, _ = ledger.open(title, origin, by)
+        ledger.assign(item.id, "fleet", "chief")
+        ledger.add_backlog(item.id, by)
+        ids.append(item.id)
+        clock.t += 1
+    assert [i.title for i in ledger.backlog_of("fleet")] == ["tom one", "tom two", "fleet idea"]
+    ledger.move(ids[1], "dropped", TOM)
+    assert [i.title for i in ledger.backlog_of("fleet")] == ["tom two", "fleet idea"]  # open items only
+    assert ledger.backlog_of("chief") == []
+
+
+def test_a_new_wake_on_an_item_replaces_the_one_not_yet_run(ledger, clock):
+    item, _ = ledger.open("x", "tom", TOM)
+    ledger.wake_at(item.id, "fleet", clock.t + 60, "first")
+    ledger.wake_at(item.id, "fleet", clock.t + 120, "second")
+    assert ledger.due_wakes() == []
+    clock.t += 120
+    (wake,) = ledger.due_wakes()
+    assert wake["note"] == "second"
+    ledger.wake_started(wake["id"])
+    assert ledger.due_wakes() == [] and ledger.wakes_of("fleet") == []
+
+
+def test_clock_runs_are_counted_by_member_kind_and_day(ledger, clock):
+    ledger.clock_started("fleet", "backlog", 1)
+    ledger.clock_started("fleet", "round", 2, "2027-01-15 09:00")
+    ledger.clock_started("chief", "wake", 3)
+    assert ledger.clock_runs_today("fleet", ("backlog", "wake")) == 1
+    assert ledger.clock_runs_today("fleet", ("backlog",), item_id=1) == 1
+    assert ledger.round_ran("fleet", "2027-01-15 09:00") and not ledger.round_ran("chief", "2027-01-15 09:00")
+    clock.t += 86400
+    assert ledger.clock_runs_today("fleet", ("backlog", "wake", "round")) == 0
+    with pytest.raises(ValueError):
+        ledger.clock_started("fleet", "hourly", 1)
+
+
+def test_a_round_item_takes_no_message_and_closes_with_nothing_said(ledger):
+    item, _ = ledger.open("fleet's round", "staff", "frontdesk", alert_key="clock/round/fleet/2027-01-15 09:00")
+    for kind in ("chat", "pitch", "reminder", "system"):
+        with pytest.raises(RuleBroken):
+            ledger.check_send(item.id, kind)
+    ledger.end_round(item.id)
+    assert ledger.get(item.id).state == "closed"
+    other, _ = ledger.open("not a round", "staff", "fleet")
+    with pytest.raises(RuleBroken):
+        ledger.end_round(other.id)
+
+
+def test_the_clock_tables_are_added_to_an_old_item_list(tmp_path, clock):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.executescript("CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',"
+                      " owner TEXT, state TEXT NOT NULL DEFAULT 'noticed', origin TEXT NOT NULL, alert_key TEXT,"
+                      " embedding BLOB, urgent INTEGER NOT NULL DEFAULT 0, session_id TEXT, reminded_ts REAL,"
+                      " created_ts REAL NOT NULL, updated_ts REAL NOT NULL);")
+    old.close()
+    ledger = Ledger(path, tom=TOM, clock=clock)
+    item, _ = ledger.open("x", "tom", TOM)
+    ledger.add_backlog(item.id, "tom")
+    assert ledger.on_backlog(item.id)

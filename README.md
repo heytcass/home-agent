@@ -38,8 +38,10 @@ result that was checked.
 
 The rules are in [BRIEF.md](BRIEF.md). The short version:
 
-- **Driven by open work, never by the clock.** No daily report. No message
-  exists because a timer fired.
+- **The clock may start silent work, never a message.** It works the
+  backlog, walks each owner's rounds, and keeps the "I'll check again
+  tomorrow" promises. A run it started speaks only if it found or finished
+  something that earns it. No daily report.
 - **Done means the world changed and it was checked.** A message is never
   the finish line.
 - **A problem is said once.** It becomes one tracked item, worked until

@@ -207,3 +207,58 @@ yes only `host_status` and `flake_update` reach a host.
 
 Flake updates need no yes: the lock file is produced by the door, never by a
 member.
+
+## The clock
+
+The clock may start silent work. It may never start a message. It is one
+loop in the front desk (`FrontDesk.tick`, once a minute) with its state in
+`items.db`, so a restart forgets nothing and runs nothing twice. It starts
+three kinds of run, in this order of claim:
+
+1. **Follow-through.** A member that tells Tom it will check something
+   later calls `wake_me(at, check)`. The clock runs the item at that time
+   (or at its first chance after it) with a prompt that repeats what was
+   promised. One pending check per item; a new one replaces it. A check on
+   an item Tom dropped, or that was shelved, lapses.
+2. **Rounds.** At each local time in the member's `rounds` (option
+   `members.<name>.rounds`), if its definition has a `## Rounds` checklist,
+   the member walks it on an item of its own (`alert_key`
+   `clock/round/<member>/<day time>`). Nothing can be said on that item:
+   `check_send` refuses every message on it. Each real finding is one
+   `open_item()`, matched against open items like an alert (same title, or
+   the embedding match), and goes onto the member's backlog. The round's
+   item is closed when the run ends, so a round that finds nothing leaves
+   nothing behind. A round left open by a restart is closed by the next tick.
+3. **Backlog.** Work that is not on fire, put on a member's backlog with
+   `add_backlog(title, body, owner)` (any member has it; the chief uses it
+   when Tom says "put X on the backlog"). An item added while the member is
+   working an item Tom opened is Tom's (`origin = tom`): working it is a
+   reply and never counts against the one unprompted item a day. Any other
+   is the staff's (`origin = staff`) and counts like anything else the
+   staff starts. Tom's come first, then the oldest. An item waiting on Tom
+   (`pitched`, `proposed`, `waiting`, or answered by the member and not yet
+   by him) is not picked up, nor one whose message was held today, nor one
+   the clock already ran today. `tend` never wakes a backlog item as
+   stale; only the clock does, so all its work stays under these limits.
+
+What the clock checks before it starts anything:
+
+| Rule | Default | Where |
+|---|---|---|
+| Only between `clock.startHour` and `clock.endHour`, local time | 08:00 to 21:00 | `FrontDesk.tick` |
+| A run it started posts nothing after `endHour` | | `speak_until` in `Runner.tools` (`quiet_now`) |
+| One clock run at a time, and never for a member with a run queued or in flight | | `clock_busy`, `FrontDesk._idle` |
+| Spent today, plus runs in flight at their budgets, plus this run's budget, at most `clock.shareOfDailyCap` of the daily cap; and the month must cover the budget | 60% of $3.00 | `FrontDesk._affords` |
+| Its own budget per run, in place of `per_run_cap_usd` | backlog $1.00, round $0.50, follow-through $0.50 | `Runner.run(budget_usd=)` |
+| Backlog and follow-through runs per member per day (rounds are separate) | 2 | `clock_runs` table |
+| Each backlog item at most once a day | | `clock_runs` table |
+
+Whether a clock-started run may then speak is decided where every message
+is: `Ledger.check_send`, with the same one-a-day ceiling. A handoff during
+a clock run does not start the new owner at once; it waits for the
+clock (backlog) or for `tend`.
+
+Tables, in `items.db`: `backlog(item_id, added_by, ts)`,
+`wakes(id, item_id, member, due_ts, note, started_ts)`, and
+`clock_runs(id, ts, member, kind, item_id, slot)`. A row in `clock_runs`
+(and `started_ts` on a wake) is written before the run is queued.

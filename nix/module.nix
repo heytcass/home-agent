@@ -86,6 +86,13 @@ let
     door_socket = doorSocket;
     hosts = hostNames;
     alert_field = cfg.alertField;
+    clock_start_hour = cfg.clock.startHour;
+    clock_end_hour = cfg.clock.endHour;
+    clock_share = cfg.clock.shareOfDailyCap;
+    clock_runs_per_day = cfg.clock.runsPerDay;
+    backlog_budget_usd = cfg.clock.backlogBudgetUsd;
+    round_budget_usd = cfg.clock.roundBudgetUsd;
+    wake_budget_usd = cfg.clock.followUpBudgetUsd;
     members = lib.mapAttrs (name: m: {
       user_id = m.userId;
       token_file = m.tokenFile;
@@ -93,6 +100,7 @@ let
       workdir = "${memberDir name}/work";
       socket = memberSocket name;
       source_bundle = lib.optionalString m.flakeCopy sourceBundle;
+      rounds = m.rounds;
     }) cfg.members;
   } cfg.extraSettings;
 
@@ -269,10 +277,26 @@ let
           lists `propose_change`.
         '';
       };
+      rounds = mkOption {
+        type = types.listOf (types.strMatching "([01][0-9]|2[0-3]):[0-5][0-9]");
+        default = [ "09:00" ];
+        example = [ "09:00" "16:00" ];
+        description = ''
+          Local times of this member's rounds: a walk of its own area that
+          nobody asked for, along the checklist under `## Rounds` in its
+          definition (members/<name>.md). A member whose definition has no
+          such checklist gets no round whatever this says (the chief has
+          none). `[ ]` turns its rounds off. A time outside the clock's hours
+          runs when they start. A round says nothing; each real finding
+          becomes an item on the member's backlog.
+        '';
+      };
     };
   };
 
   hourType = types.ints.between 0 23;
+  usd = description: default: mkOption { type = types.float; inherit default description; };
+  clockBudgets = with cfg.clock; [ backlogBudgetUsd roundBudgetUsd followUpBudgetUsd ];
 in
 {
   options.services.home-staff = {
@@ -385,6 +409,39 @@ in
         Extra keys merged into the front desk's config.toml, for fields of
         staff/config.py that have no option here. Never put secrets in it.
       '';
+    };
+
+    clock = {
+      startHour = mkOption {
+        type = hourType;
+        default = 8;
+        description = "Local hour from which the front desk's clock may start silent work (backlog, rounds, follow-through).";
+      };
+      endHour = mkOption {
+        type = types.ints.between 1 24;
+        default = 21;
+        description = ''
+          Local hour at which the clock stops starting work. A run the clock
+          started posts nothing after it, even if it is still going.
+        '';
+      };
+      shareOfDailyCap = mkOption {
+        type = types.numbers.between 0.0 1.0;
+        default = 0.6;
+        description = ''
+          The clock starts no run that could take the day's spend (counting
+          runs in flight at their budgets) past this share of `dailyCapUsd`,
+          so work Tom or an alert starts always has the rest.
+        '';
+      };
+      runsPerDay = mkOption {
+        type = types.ints.unsigned;
+        default = 2;
+        description = "Backlog and follow-through runs the clock may start per member per day. Rounds are not counted; they run at their own times.";
+      };
+      backlogBudgetUsd = usd "Budget of one backlog run the clock starts, in US dollars." 1.0;
+      roundBudgetUsd = usd "Budget of one round, in US dollars." 0.5;
+      followUpBudgetUsd = usd "Budget of one follow-through run (a check a member asked for with wake_me), in US dollars." 0.5;
     };
 
     relay = {
@@ -512,6 +569,15 @@ in
       {
         assertion = cfg.door.nightStartHour != cfg.door.nightEndHour;
         message = "services.home-staff.door: nightStartHour and nightEndHour must differ.";
+      }
+      {
+        assertion = cfg.clock.startHour < cfg.clock.endHour;
+        message = "services.home-staff.clock: startHour must come before endHour on the same day.";
+      }
+      {
+        # A run whose budget does not fit in the clock's share would never start.
+        assertion = lib.all (b: b > 0 && b <= cfg.clock.shareOfDailyCap * cfg.dailyCapUsd) clockBudgets;
+        message = "services.home-staff.clock: every budget must be above 0 and at most shareOfDailyCap times dailyCapUsd.";
       }
     ];
 

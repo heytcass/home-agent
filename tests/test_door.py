@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -24,6 +25,26 @@ NIX = Path(__file__).parent.parent / "nix"
 YES = datetime(2026, 11, 22, 21, 0).timestamp()  # Tom said yes the evening before
 OLD_SYS, NEW_SYS = "/nix/store/old", "/nix/store/new"  # what the fake host reports
 OLD, NEW = "0" * 32 + "-old-system", "1" * 32 + "-new-system"  # store names for the root script
+
+
+def tree_name(where: Path) -> str:
+    """The commit a fake tree names, or a digest of a real tree's files."""
+    flake = (where / "flake.nix").read_text()
+    if flake.startswith("# "):
+        return flake.split()[-1]
+    files = sorted(p for p in where.rglob("*") if p.is_file())
+    return hashlib.sha1(b"".join(p.read_bytes() for p in files)).hexdigest()
+
+
+def tar(rev: str) -> bytes:
+    """What the fake `git archive` of a commit gives: a tree that names the commit."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as archive:
+        data = f"# {rev}\n".encode()
+        info = tarfile.TarInfo("flake.nix")
+        info.size = len(data)
+        archive.addfile(info, io.BytesIO(data))
+    return out.getvalue()
 
 
 class Fake:
@@ -53,6 +74,8 @@ class Fake:
         self.reachable = True
         self.polls = 0
         self.gate: asyncio.Event | None = None  # set to block inside sleep
+        self.drvs: dict[tuple[str, str], str | None] = {}  # (rev, host) -> drvPath; None: does not evaluate
+        self.evals: list[tuple[str, str]] = []  # (rev, host), in the order they were evaluated
 
     def now(self):
         return self.t
@@ -66,6 +89,12 @@ class Fake:
         assert isinstance(argv, list) and all(isinstance(a, str) for a in argv), argv
         assert stdin is None or isinstance(stdin, bytes)
         self.runs.append(argv)
+        if argv[0] == "nix" and argv[1] == "eval":
+            rev = tree_name(Path(cwd))
+            host = argv[-1].split("#nixosConfigurations.")[1].split(".")[0]
+            self.evals.append((rev, host))
+            drv = self.drvs.get((rev, host), f"/nix/store/{rev[:8]}-nixos-system-{host}.drv")
+            return (0, drv.encode(), "") if drv else (1, b"", f"error: undefined variable 'typo' in {host}")
         if argv[0] == "nix":
             return (1, b"", self.fail["nix"]) if "nix" in self.fail else (0, b"", "")
         assert argv[0] == "git"
@@ -90,7 +119,7 @@ class Fake:
         if sub == "ls-tree":
             return 0, self.tree.encode(), ""
         if sub == "archive":
-            return 0, b"TAR:" + args[-1].encode(), ""
+            return 0, tar(args[-1]), ""
         if sub == "push" and args[-1].endswith(":refs/heads/main") and "push-main" in self.fail:
             return 1, b"", self.fail["push-main"]
         return 0, b"", ""
@@ -330,7 +359,8 @@ async def test_prepare_applies_patch_and_reports_files(tmp_path, caplog):
         {"path": "nix/module.nix", "added": 3, "removed": 1},
         {"path": "logo.png", "added": None, "removed": None},
         {"path": "docs/a b.md", "added": 10, "removed": 0}],
-        "touches_flake": False, "diff": "diff --git a/x b/x\n", "diff_truncated": False}
+        "touches_flake": False, "diff": "diff --git a/x b/x\n", "diff_truncated": False,
+        "evaluated": ["suzuka", "spa", "silverstone", "monza"], "changes": ["suzuka", "spa", "silverstone", "monza"]}
     diffs = [r for r in fake.runs if "diff" in r and "--numstat" not in r]
     assert diffs[0][-2:] == [MAIN, REV]  # the whole change from main, not just the last commit
     subs = [[a for a in r[5:]] for r in fake.runs if r[0] == "git" and r[1] == "-c"]
@@ -354,7 +384,82 @@ async def test_prepare_failure_aborts_and_leaves_branch_alone(tmp_path):
     assert fake.tips["refs/heads/staff/item-7"] == REV2
 
 
-# --- deploy ---
+# --- prepare: every host is evaluated before Tom sees the patch ---
+
+async def test_prepare_names_the_hosts_the_patch_changes_and_evaluates_main_once(tmp_path):
+    door, fake = make(tmp_path)
+    fake.heads = [MAIN, REV, MAIN, REV2]
+    for host in ("suzuka", "spa"):  # a patch to monza and silverstone only
+        fake.drvs[(REV, host)] = fake.drvs[(REV2, host)] = f"/nix/store/{MAIN[:8]}-nixos-system-{host}.drv"
+    reply = await ask(door, op="prepare", item_id=7, patch="From abc\n")
+    assert reply["ok"], reply
+    assert reply["evaluated"] == ["suzuka", "spa", "silverstone", "monza"]
+    assert reply["changes"] == ["silverstone", "monza"]
+    assert fake.evals == [(MAIN, h) for h in door.roll] + [(REV, h) for h in door.roll]
+    eval_argv = next(r for r in fake.runs if r[:2] == ["nix", "eval"])
+    assert eval_argv[-1].endswith("#nixosConfigurations.suzuka.config.system.build.toplevel.drvPath")
+    assert eval_argv[-1].startswith("path:")  # the unpacked tree, as the host builds it
+
+    fake.evals.clear()
+    reply = await ask(door, op="prepare", item_id=8, patch="From abc\n")
+    assert reply["ok"] and fake.evals == [(REV2, h) for h in door.roll]  # main was evaluated already
+
+
+async def test_a_patch_that_does_not_evaluate_is_refused_and_gets_no_branch(tmp_path):
+    door, fake = make(tmp_path)
+    fake.heads = [MAIN, REV]
+    fake.tips["refs/heads/staff/item-7"] = REV2  # an earlier, approved prepare
+    fake.drvs[(REV, "silverstone")] = None
+    reply = await ask(door, op="prepare", item_id=7, patch="From abc\n")
+    assert not reply["ok"]
+    assert reply["error"].startswith("The patch does not evaluate for silverstone, so it was not proposed:")
+    assert "undefined variable 'typo'" in reply["error"]
+    assert fake.tips["refs/heads/staff/item-7"] == REV2
+    assert (REV, "monza") not in fake.evals  # it stops at the first host that fails
+
+
+async def test_a_patch_that_changes_no_host_is_allowed_and_says_so(tmp_path):
+    door, fake = make(tmp_path)
+    fake.heads = [MAIN, REV]
+    for host in ("suzuka", "spa", "silverstone", "monza"):
+        fake.drvs[(REV, host)] = f"/nix/store/{MAIN[:8]}-nixos-system-{host}.drv"
+    reply = await ask(door, op="prepare", item_id=7, patch="From abc\n")
+    assert reply["ok"] and reply["changes"] == [] and fake.tips["refs/heads/staff/item-7"] == REV
+
+
+async def test_a_host_broken_on_main_counts_as_changed_when_the_patch_mends_it(tmp_path):
+    door, fake = make(tmp_path)
+    fake.heads = [MAIN, REV]
+    fake.drvs[(MAIN, "spa")] = None
+    for host in ("suzuka", "silverstone", "monza"):
+        fake.drvs[(REV, host)] = f"/nix/store/{MAIN[:8]}-nixos-system-{host}.drv"
+    reply = await ask(door, op="prepare", item_id=7, patch="From abc\n")
+    assert reply["ok"] and reply["changes"] == ["spa"]
+
+
+async def test_evaluation_has_a_time_limit_and_leaves_the_repo_free(tmp_path):
+    door, fake = make(tmp_path, eval_timeout_s=1)
+    fake.heads = [MAIN, REV]
+    real, seen = fake.run, []
+
+    async def run(argv, stdin=None, cwd=None):
+        if argv[0] == "nix":
+            seen.append(door.repo.locked())
+            if len(seen) == 5:
+                await asyncio.sleep(5)  # the patched suzuka hangs
+        return await real(argv, stdin=stdin, cwd=cwd)
+
+    door.run = run
+    reply = await ask(door, op="prepare", item_id=7, patch="From abc\n")
+    assert seen == [False] * 5  # the repo lock is not held while nix runs
+    assert not reply["ok"] and "suzuka" in reply["error"] and "longer than 1 s" in reply["error"]
+    assert "refs/heads/staff/item-7" not in fake.tips
+
+
+async def test_evaluation_runs_at_night(tmp_path):
+    door, fake = make(tmp_path)
+    fake.t, fake.heads = NIGHT, [MAIN, REV]
+    assert (await ask(door, op="prepare", item_id=7, patch="From abc\n"))["ok"]  # it changes no host
 
 async def test_deploy_refuses_rev_that_is_not_the_branch_tip(tmp_path):
     door, fake = make(tmp_path)
@@ -376,7 +481,7 @@ async def test_dry_activate_sends_archive_of_that_rev(tmp_path):
     fake.tips["refs/heads/staff/item-7"] = REV
     reply = await door.handle(json.dumps(deploy_req(action="dry-activate", host="spa")).encode())
     assert reply == {"ok": True, "rev": REV, "log": "dry-activate done"}
-    assert fake.remotes == [("spa", f"dry-activate {REV}", b"TAR:" + REV.encode())]
+    assert fake.remotes == [("spa", f"dry-activate {REV}", tar(REV))]
     assert door.state["hosts"] == {}
 
 
@@ -387,7 +492,7 @@ async def test_switch_confirms_only_after_healthy_status(tmp_path):
     reply = await door.handle(json.dumps(deploy_req()).encode())
     assert reply["ok"] and reply["rev"] == REV
     assert fake.verbs() == ["status", f"switch {REV}", "status", "status", "status", f"confirm {REV}"]
-    assert fake.remotes[1][2] == b"TAR:" + REV.encode()
+    assert fake.remotes[1][2] == tar(REV)
     saved = json.loads((tmp_path / "state.json").read_text())
     assert saved["hosts"] == {"suzuka": REV} and saved["pending"] == {}
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".state-")] == []
@@ -818,6 +923,13 @@ def git(cwd, *args, stdin=None):
     return subprocess.run([*GIT, *args], cwd=cwd, input=stdin, check=True, capture_output=True).stdout
 
 
+def real_git(door, fake):
+    """The door's own `run` for git, the fake's for nix (a test build has no Nix daemon)."""
+    async def run(argv, stdin=None, cwd=None):
+        return await (fake.run if argv[0] == "nix" else door._run)(argv, stdin=stdin, cwd=cwd)
+    return run
+
+
 @pytest.mark.skipif(not shutil.which("git"), reason="git is not installed")
 async def test_prepare_deploy_finish_with_real_git(tmp_path):
     origin, work = tmp_path / "origin.git", tmp_path / "work"
@@ -836,7 +948,7 @@ async def test_prepare_deploy_finish_with_real_git(tmp_path):
 
     fake = Fake()
     door, _ = make(tmp_path, fake, repo_url=str(origin))
-    door.run = door._run  # real git; the hosts stay fake
+    door.run = real_git(door, fake)  # the hosts and nix stay fake
 
     assert not (await ask(door, op="prepare", item_id=7, patch="not a patch\n"))["ok"]
     reply = await ask(door, op="prepare", item_id=7, patch=patch)

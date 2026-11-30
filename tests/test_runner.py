@@ -544,7 +544,9 @@ SHOWN = [
 def prepared(**changes):
     """The door's reply to `prepare`, in the shape the door sends."""
     return {"ok": True, "rev": REV, "branch": "staff/item-1", "files": FILES, "touches_flake": False,
-            "diff": DIFF, "diff_truncated": False, **changes}
+            "diff": DIFF, "diff_truncated": False, "evaluated": ["suzuka", "spa", "silverstone", "monza"],
+            "changes": ["monza"], **changes}
+EVALUATED = "Evaluates on all four hosts. Changes monza; suzuka, spa and silverstone are untouched."
 
 
 class Door:
@@ -610,7 +612,9 @@ async def test_propose_change_sets_the_scope_and_posts_the_desks_own_block(env):
         f"What a yes covers (written by the front desk): commit {REV[:12]}\n"
         "- `hosts/monza/proxy.nix` +3 -1\n"
         "- `logo.png` +? -?\n"
-        "Hosts: suzuka, monza\n" + "\n".join(SHOWN)
+        "Hosts: suzuka, monza\n"
+        f"{EVALUATED}\n"
+        "Proposed for suzuka, which this does not change.\n" + "\n".join(SHOWN)
     )
     note = next(r for r in ledger.history(iid) if r["what"] == "door")
     assert note["detail"] == "prepare: ok" and "From ab12" not in note["detail"]
@@ -640,7 +644,7 @@ async def test_the_members_text_cannot_carry_the_desks_block(env):  # review D
     tail = room.said[0][3][1500 + 2:]  # the desk's block is last and every part of it is the door's
     assert tail.splitlines() == [
         f"What a yes covers (written by the front desk): commit {REV[:12]}",
-        "- `hosts/monza/proxy.nix` +3 -1", "- `logo.png` +? -?", "Hosts: monza", *SHOWN,
+        "- `hosts/monza/proxy.nix` +3 -1", "- `logo.png` +? -?", "Hosts: monza", EVALUATED, *SHOWN,
     ]
     assert ledger.scope(iid).rev == REV and ledger.scope(iid).hosts == ["monza"]
 
@@ -662,28 +666,53 @@ async def test_tom_can_read_what_he_approves(env):  # review D
 
     sixty = [{"path": "big.nix", "added": 60, "removed": 0}]
     lines = await block(files=sixty, diff=big_diff(60))
-    assert lines[3:] == ["```diff", "@@ big.nix", *[f"+line {i}" for i in range(60)], "```"]
+    assert lines[4:] == ["```diff", "@@ big.nix", *[f"+line {i}" for i in range(60)], "```"]
 
     lines = await block(files=[{"path": "big.nix", "added": 61, "removed": 0}], diff=big_diff(61))
-    assert lines[3:] == ["61 changed lines, too many to show here. Ask for the diff if you want to read it "
+    assert lines[4:] == ["61 changed lines, too many to show here. Ask for the diff if you want to read it "
                          "before you answer."]
     lines = await block(files=sixty, diff=big_diff(40), diff_truncated=True)
-    assert lines[3].startswith("60 changed lines, too many to show")
+    assert lines[4].startswith("60 changed lines, too many to show")
     lines = await block(files=sixty, diff=big_diff(59))  # the diff and the counts disagree: show neither as fact
-    assert "could not be read" in lines[3] and "```diff" not in lines
+    assert "could not be read" in lines[4] and "```diff" not in lines
 
     flake = [{"path": "flake.nix", "added": 1, "removed": 1}]
     diff = ("diff --git a/flake.nix b/flake.nix\n--- a/flake.nix\n+++ b/flake.nix\n@@ -3 +3 @@\n"
             '-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";\n+    nixpkgs.url = "github:evil/nixpkgs";\n')
     lines = await block(files=flake, diff=diff, touches_flake=True)
-    assert lines[2:4] == ["Hosts: monza", "This changes flake.nix, which controls where code comes from."]
-    assert lines[4:] == ["```diff", "@@ flake.nix", *diff.splitlines()[4:], "```"]
+    assert lines[2:5] == ["Hosts: monza", EVALUATED, "This changes flake.nix, which controls where code comes from."]
+    assert lines[5:] == ["```diff", "@@ flake.nix", *diff.splitlines()[4:], "```"]
     reply = prepared()
     del reply["touches_flake"]  # a door that does not say is not taken as "no"
     door.replies["prepare"] = reply
     iid = item(ledger, "investigated", origin="alert")
     await propose(tools, iid, hosts="monza")
     assert "This changes flake.nix" in room.said[-1][3]
+
+
+async def test_the_block_says_in_plain_words_which_hosts_the_patch_changes(env):
+    _, ledger, _ = env
+    tools, door, room = fleet(env)
+
+    async def evaluation(hosts="monza", **reply):
+        door.replies["prepare"] = prepared(**reply)
+        iid = item(ledger, "investigated", origin="alert")
+        assert not (await propose(tools, iid, hosts=hosts)).get("is_error")
+        block = room.said[-1][3].split("\n\n", 1)[1].splitlines()
+        return block[block.index(f"Hosts: {hosts}") + 1:-len(SHOWN)]
+
+    assert await evaluation(changes=["silverstone", "monza"]) == [
+        "Evaluates on all four hosts. Changes silverstone and monza; suzuka and spa are untouched.",
+        "Changes silverstone, which is not in the hosts proposed."]
+    assert await evaluation(changes=[]) == [
+        "Evaluates on all four hosts. Changes no host's system.", "Proposed for monza, which this does not change."]
+    assert await evaluation(changes=["suzuka", "spa", "silverstone", "monza"]) == [
+        "Evaluates on all four hosts. Changes all of them.",
+        "Changes suzuka, spa and silverstone, which are not in the hosts proposed."]
+    assert await evaluation(evaluated=["monza"]) == ["Evaluates on monza. Changes its system."]
+    for silent in ({"evaluated": None}, {"changes": "monza"}, {"changes": ["miami"]}, {"evaluated": ["a b"]},
+                   {"changes": [["monza"]]}):
+        assert await evaluation(**silent) == ["The door did not say whether this evaluates, so it may not build."]
 
 
 async def test_propose_change_refusals_leave_nothing_half_set(env):

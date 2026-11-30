@@ -106,7 +106,7 @@ failure, `error` (a sentence a member can relay to Tom).
 
 | Request | What the door does |
 |---|---|
-| `{"op": "prepare", "item_id": 7, "patch": "<git format-patch text>"}` | Fetch origin, make branch `staff/item-7` from `origin/main`, apply the patch with `git am`. A patch that changes a `flake.lock` or a `.gitattributes` is refused. Reply `rev`, `files` (a list of `{"path", "added", "removed"}`, counts null for a binary file), `touches_flake`, and `diff` (the commit against main, cut at 200 KB, with `diff_truncated`). Nothing is pushed. |
+| `{"op": "prepare", "item_id": 7, "patch": "<git format-patch text>"}` | Fetch origin, make branch `staff/item-7` from `origin/main`, apply the patch with `git am`. A patch that changes a `flake.lock` or a `.gitattributes` is refused. Then evaluate every served host's system (`nix eval` of `nixosConfigurations.<host>.config.system.build.toplevel.drvPath`, on the commit's tree unpacked, as the host builds it) at main and at the commit, outside the repo lock, each under `eval_timeout_s`; main's results are kept until main moves. A host the commit does not evaluate for refuses the prepare with nix's error, and the branch is not made. Reply `rev`, `files` (a list of `{"path", "added", "removed"}`, counts null for a binary file), `touches_flake`, `diff` (the commit against main, cut at 200 KB, with `diff_truncated`), `evaluated` (the hosts, in roll order), and `changes` (those whose drvPath differs from main's; empty for a patch that changes no system). Nothing is built and nothing is pushed. |
 | `{"op": "deploy", "host": "suzuka", "action": "dry-activate"\|"switch", "rev": "<40 hex>", "item_id": 7, "urgent": false, "approved_ts": 1700000000}` | Refuse unless `rev` is the tip of `staff/item-7`. Send that commit's source to the host and run the action. For `switch`: wait for the host's health check, then confirm; if health fails or the host never answers, the host reverts by itself. Reply `log` (tail). |
 | `{"op": "flake_update", "host": "suzuka", "item_id": 7, "urgent": false}` | For the first host (always suzuka): fetch origin, branch `staff/flake-update` from `origin/main`, run `nix flake update`, commit. Refuse if anything but `flake.lock` changed. Then switch that host. For later hosts: same commit, only in roll order, only if every earlier host is on it and healthy. |
 | `{"op": "restart", "host": "spa", "unit": "matrix-synapse.service", "item_id": 7, "urgent": false, "approved_ts": ...}` | Restart one unit on the host. |
@@ -138,7 +138,8 @@ Rules the door enforces on its own, whatever the front desk says:
 Config: a JSON file named by `DOOR_CONFIG` with `socket`, `repo_url`,
 `checkout`, `state_path`, `source_bundle` (optional), `ssh_key`, `hosts` (name to address),
 `night_start_hour`, `night_end_hour`, `revert_after_s` (default 300),
-`build_timeout_s` (default 3600), `approval_max_age_s` (default 86400).
+`build_timeout_s` (default 3600), `approval_max_age_s` (default 86400),
+`eval_timeout_s` (default 600, per host evaluation).
 
 ## On each host
 
@@ -189,7 +190,9 @@ Host settings live in `/etc/staff-deploy.conf`: `REVERT_AFTER_S` (default
 A proposal fixes a scope on the item: the commit (or the unit and verb) and
 the hosts. Under the member's text the front desk writes its own block from
 the door's `prepare` reply: the commit, the files, the diff itself (up to 60
-changed lines), and a warning when `flake.nix` changes. Member text may not
+changed lines), which hosts it evaluates on and which of them it changes (and
+any proposed host it leaves alone, or changed host it leaves out), and a
+warning when `flake.nix` changes. Member text may not
 contain the block's heading and is capped at 1500 characters, so the block
 is always the last thing in the message.
 

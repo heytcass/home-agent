@@ -39,7 +39,8 @@ DOOR_TOOLS = ("propose_change", "propose_action", "deploy", "act", "flake_update
               "finish_flake_update", "host_status")
 MAY_PROPOSE = ("investigated", "proposed", "approved")
 SOURCE_WAIT_S = 180  # longest a run waits for the door to publish main before starting without it
-SLOW_TOOLS = ("deploy", "act", "flake_update")  # they wait on a host, so their time is not the run's
+# They wait on a host, or on the door evaluating every host, so their time is not the run's.
+SLOW_TOOLS = ("propose_change", "deploy", "act", "flake_update")
 DESK_MARK = "written by the front desk"  # heads the block Tom approves; no member text may carry it
 MAX_PROPOSAL = 1500  # characters of member text above the desk's block
 MAX_SHOWN = 60  # changed lines the desk prints in a proposal
@@ -236,6 +237,37 @@ def _changed_lines(diff: str) -> list[str]:
     return out
 
 
+NUMBERS = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
+
+
+def _names(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def _evaluation(reply: dict, hosts: list[str]) -> list[str]:
+    """What the door's evaluation of every host found, in plain words."""
+    evaluated, changes = reply.get("evaluated"), reply.get("changes")
+    if not (isinstance(evaluated, list) and evaluated and all(isinstance(h, str) and _NAME.match(h) for h in evaluated)
+            and isinstance(changes, list) and all(isinstance(h, str) and h in evaluated for h in changes)):
+        return ["The door did not say whether this evaluates, so it may not build."]
+    changed = [h for h in evaluated if h in changes]
+    same = [h for h in evaluated if h not in changes]
+    n = len(evaluated)
+    line = f"Evaluates on {_names(evaluated) if n == 1 else f'all {NUMBERS.get(n, n)} hosts'}. "
+    if not changed:
+        line += "Changes no host's system."
+    elif not same:
+        line += "Changes its system." if n == 1 else "Changes all of them."
+    else:
+        line += f"Changes {_names(changed)}; {_names(same)} {'is' if len(same) == 1 else 'are'} untouched."
+    out = [line]
+    if idle := [h for h in hosts if h in same]:
+        out.append(f"Proposed for {_names(idle)}, which this does not change.")
+    if missed := [h for h in changed if h not in hosts]:
+        out.append(f"Changes {_names(missed)}, which {'is' if len(missed) == 1 else 'are'} not in the hosts proposed.")
+    return out
+
+
 def _change_block(reply: dict, hosts: list[str]) -> str:
     """What Tom is shown under a proposed change. Every part of it is the door's
     account of the real commit against main; none of it is the member's."""
@@ -248,6 +280,7 @@ def _change_block(reply: dict, hosts: list[str]) -> str:
         lines.append(f"- `{path}` +{added} -{removed}")  # "?": the door counts no lines in a binary file
         total += sum(n for n in (added, removed) if n != "?")
     lines.append(f"Hosts: {', '.join(hosts)}")
+    lines += _evaluation(reply, hosts)
     if reply.get("touches_flake") is not False:
         lines.append("This changes flake.nix, which controls where code comes from.")
     shown = _changed_lines(str(reply.get("diff") or ""))

@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import logging
 import math
 import os
 import re
+import tarfile
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -193,6 +195,9 @@ class Door:
         self.sleep = sleep
         self.locks = {h: asyncio.Lock() for h in self.roll}
         self.repo = asyncio.Lock()  # the checkout's work tree, one user at a time
+        self.eval_timeout_s = int(cfg.get("eval_timeout_s", 600))
+        self.evaluating = asyncio.Lock()
+        self.evaluated: dict[str, dict[str, str | None]] = {}  # main's rev -> each host's drvPath
         self.state_path = Path(cfg["state_path"])
         # hosts: host -> rev confirmed healthy there. pending: host -> a switch
         # that is waiting for health. flake_update: the rev being rolled out.
@@ -441,10 +446,57 @@ class Door:
                 raise Refused("The patch changes a .gitattributes file; such a patch is not accepted.")
             # Everything from main to the new tip, however many commits the patch has.
             diff = (await self._git("diff", "--no-ext-diff", "--no-textconv", base, rev)).encode()
+            trees = {r: await self._archive(r) for r in (base, rev)}  # cheap; main's may be needed after all
+        # Evaluation takes minutes and needs no work tree, so the repo is free meanwhile.
+        changed = await self._changed_hosts(base, rev, trees)
+        async with self.repo:
+            # Only an evaluated commit becomes the item's branch, the one deploy accepts.
             await self._git("branch", "--force", f"staff/item-{item}", rev)
         return {"rev": rev, "branch": f"staff/item-{item}", "files": files,
                 "touches_flake": "flake.nix" in names,
-                "diff": diff[:MAX_DIFF].decode(errors="ignore"), "diff_truncated": len(diff) > MAX_DIFF}
+                "diff": diff[:MAX_DIFF].decode(errors="ignore"), "diff_truncated": len(diff) > MAX_DIFF,
+                "evaluated": list(self.roll), "changes": changed}
+
+    async def _changed_hosts(self, base: str, rev: str, trees: dict[str, bytes]) -> list[str]:
+        """Evaluate every host at main and at the patched commit, the way the
+        host itself will (`nixos-rebuild --flake <unpacked tree>#<host>`).
+        Returns the hosts whose system the patch changes, in roll order. A
+        host the patch breaks refuses the prepare; one already broken on main
+        counts as changed when the patch makes it evaluate."""
+        async with self.evaluating:  # one evaluation at a time: each can take gigabytes
+            for r in (base, rev):
+                if r not in self.evaluated:
+                    self.evaluated[r] = await self._evaluate(trees[r], refuse=r == rev)
+            old, new = self.evaluated[base], self.evaluated.pop(rev)
+            for r in [r for r in self.evaluated if r != base]:
+                del self.evaluated[r]  # main moved: only the newest main is worth keeping
+        return [h for h in self.roll if new[h] != old.get(h)]
+
+    async def _evaluate(self, tar: bytes, refuse: bool) -> dict[str, str | None]:
+        """host -> the drvPath of its system for this tree. With `refuse`, a host
+        that does not evaluate refuses; otherwise it is None."""
+        out: dict[str, str | None] = {}
+        with tempfile.TemporaryDirectory(prefix="door-eval-") as where:
+            try:
+                with tarfile.open(fileobj=io.BytesIO(tar)) as archive:
+                    archive.extractall(where, filter="data")  # no link may point out of the tree
+            except (tarfile.TarError, OSError) as e:
+                raise Refused(f"The tree could not be unpacked for evaluation: {e}") from None
+            for host in self.roll:
+                argv = ["nix", "eval", "--raw", "--no-write-lock-file",
+                        f"path:{where}#nixosConfigurations.{host}.config.system.build.toplevel.drvPath"]
+                try:
+                    rc, drv, err = await asyncio.wait_for(self.run(argv, cwd=where), self.eval_timeout_s)
+                except asyncio.TimeoutError:
+                    rc, drv, err = 124, b"", f"the evaluation took longer than {self.eval_timeout_s} s"
+                if rc == 0 and drv.strip():
+                    out[host] = drv.decode(errors="replace").strip()
+                elif refuse:
+                    raise Refused(f"The patch does not evaluate for {host}, so it was not proposed: "
+                                  f"{_tail(err, 1500)}")
+                else:
+                    out[host] = None
+        return out
 
     async def deploy(self, req: dict) -> dict:
         host = self._host(req)

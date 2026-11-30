@@ -7,12 +7,14 @@ the flake's origin), the door and its socket, the ledger, the runner and its
 tools and hooks, the worker core and its flake copy, the front desk, and the
 room's own code (classify, the rule-6 check, recording). Faked: the Matrix
 homeserver, the local model (no embedding, no routing), the hosts behind the
-door's `remote` seam, Fleet's `ssh` reads, and the model itself: a script that
+door's `remote` seam, `nix eval` behind the door's `run` seam (a build
+sandbox has no Nix daemon), Fleet's `ssh` reads, and the model itself: a script that
 does what members/fleet.md tells Fleet to do, through the same tool stubs and
 hook stubs the SDK would call.
 """
 
 import asyncio
+import hashlib
 import io
 import re
 import shutil
@@ -143,6 +145,21 @@ class Host:
             return ("disk-health[812]: cannot write /var/lib/disk-health/smart/sda.txt: No such file or directory"
                     if UNIT in failed else "disk-health[901]: saved 2 reports")
         return ""
+
+
+async def evaluate(argv, cwd):
+    """`nix eval` of one host's drvPath, standing in for nix: a host's system is
+    its own file and the modules it imports, and an unclosed brace is an error."""
+    host = argv[-1].split("#nixosConfigurations.")[1].split(".")[0]
+    where = Path(cwd)
+    names = [f"hosts/{host}.nix"]
+    names += [f"modules/{m}" for m in re.findall(r"\.\./modules/([\w.-]+)", (where / names[0]).read_text())]
+    for name in names:
+        text = (where / name).read_text()
+        if text.count("{") != text.count("}"):
+            return 1, b"", f"error: syntax error, unexpected end of file\n       at {name}:3:1"
+    digest = hashlib.sha1("".join((where / n).read_text() for n in names).encode()).hexdigest()[:32]
+    return 0, f"/nix/store/{digest}-nixos-system-{host}.drv".encode(), ""
 
 
 def untar(data: bytes) -> dict[str, str]:
@@ -280,7 +297,8 @@ async def world(tmp_path, monkeypatch):
     git(tmp_path, "init", "--quiet", str(seed))
     files = {"flake.nix": "{ outputs = { self }: { }; }\n",
              MODULE: f"{{\n  systemd.services.disk-health.serviceConfig.{BROKEN}\n}}\n",
-             **{f"hosts/{h}.nix": "{ imports = [ ../modules/disk-health.nix ]; }\n" for h in HOSTS}}
+             **{f"hosts/{h}.nix": "{ imports = [ ../modules/disk-health.nix ]; }\n" for h in ("suzuka", "monza")},
+             **{f"hosts/{h}.nix": "{ }\n" for h in ("spa", "silverstone")}}
     for name, text in files.items():
         (seed / name).parent.mkdir(parents=True, exist_ok=True)
         (seed / name).write_text(text)
@@ -297,6 +315,11 @@ async def world(tmp_path, monkeypatch):
                  "ssh_key": "", "source_bundle": str(bundle),
                  "hosts": {h: f"{h}.example.org" for h in HOSTS}},
                 remote=hosts.remote, now=clock.local, sleep=clock.sleep)
+
+    async def run(argv, stdin=None, cwd=None):  # the door's own commands; nix stands in
+        return await (evaluate(argv, cwd) if argv[0] == "nix" else door._run(argv, stdin=stdin, cwd=cwd))
+
+    door.run = run
     serving = asyncio.create_task(door.serve())
     while not (sock_dir / "door.sock").exists():
         await asyncio.sleep(0.01)
@@ -394,8 +417,8 @@ async def investigate_and_propose(fleet: Hand) -> None:
 
     text = ("disk-health fails on monza, so no disk is being checked:\n"
             f"```\n{log}\n```\n"
-            "The shared module misspells its state directory. I fixed the name; it is unbuilt here, "
-            "the host builds it at the dry-activate. I will check the unit is active on each host. "
+            "The shared module misspells its state directory. I fixed the name. "
+            "I will check the unit is active on each host. "
             "Rollback: each switch reverts by itself unless healthy. Deploy to suzuka, then monza?")
     said = await fleet.must("propose_change", patch=patch, hosts="suzuka, monza", text=text)
     assert "Nothing runs until Tom says yes" in said
@@ -439,6 +462,7 @@ async def test_an_alert_becomes_a_fix_on_main_after_one_thumbs_up(world):
     assert f"-  systemd.services.disk-health.serviceConfig.{BROKEN}" in shown
     assert f"+  systemd.services.disk-health.serviceConfig.{FIXED}" in shown
     assert "Hosts: suzuka, monza" in shown
+    assert "Evaluates on all four hosts. Changes suzuka and monza; spa and silverstone are untouched." in shown
     assert all(h.verbs == [] for h in w.hosts.by_name.values())  # nothing reached a host before the yes
 
     await deliver(w, react(proposal(w).event_id, "👍"))
@@ -488,6 +512,42 @@ async def test_a_thumbs_down_drops_the_patch_and_nothing_reaches_a_host(world):
     await deliver(w, alert_event())
     await settle(w)
     assert len(w.script.prompts) == 1 and len(w.matrix.messages()) == 1
+
+
+async def typo_then_fix(fleet: Hand) -> None:
+    """Step 2 when the first patch does not evaluate: the error comes back, Fleet fixes and proposes again."""
+    await fleet.must("move", state="investigated", detail=f"{UNIT} fails: its state directory name is misspelled")
+    await fleet.bash(f"cd flake && git switch -c item-{fleet.item} origin/main")
+    module = fleet.world.work / "flake" / MODULE
+    good = module.read_text().replace(BROKEN, FIXED)
+    await fleet.write(f"flake/{MODULE}", good.rstrip().removesuffix("}"))  # the closing brace is lost
+    await fleet.bash("cd flake && git commit --quiet -am 'disk-health: spell its state directory right'")
+    text = "The disk-health module misspells its state directory; this fixes the name. Deploy to suzuka, then monza?"
+    ok, said = await fleet.call("propose_change", patch=await fleet.bash("cd flake && git format-patch --stdout "
+                                                                            "origin/main"), hosts="suzuka, monza", text=text)
+    assert not ok and "does not evaluate for suzuka" in said and "unexpected end of file" in said
+    assert fleet.world.matrix.messages() == []  # Tom saw nothing
+    fleet_md_says("A patch that does not evaluate comes back to you with nix's error: fix it, commit again, "
+                  "and propose again.")
+    await fleet.write(f"flake/{MODULE}", good)
+    await fleet.bash("cd flake && git commit --quiet --amend -a --no-edit")
+    await fleet.must("propose_change", patch=await fleet.bash("cd flake && git format-patch --stdout origin/main"),
+                     hosts="suzuka, monza", text=text)
+
+
+async def test_a_patch_that_does_not_evaluate_goes_back_to_fleet_and_tom_sees_only_the_fix(world):
+    w = world
+    w.script.steps = [typo_then_fix]
+    await deliver(w, alert_event())
+    await settle(w)
+    item = w.ledger.open_items()[0]
+    assert item.state == "proposed" and len(w.matrix.messages()) == 1
+    assert FIXED in proposal(w).content["body"] and "Changes suzuka and monza" in proposal(w).content["body"]
+    assert all(h.verbs == [] for h in w.hosts.by_name.values())
+    refused = [r["detail"] for r in w.ledger.history(item.id) if r["what"] == "door"]
+    assert [d.split(":")[0] for d in refused] == ["prepare", "prepare"] and "does not evaluate" in refused[0]
+    # The door's branch is the evaluated commit, the one Tom is asked about.
+    assert git(w.door.checkout, "rev-parse", f"staff/item-{item.id}") == w.ledger.scope(item.id).rev
 
 
 async def stop_after_failed_canary(fleet: Hand) -> None:

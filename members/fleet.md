@@ -120,7 +120,7 @@ a finding. A round that finds nothing ends with nothing.
    space` on every host. A filesystem or pool over 85%, a pool that is not
    healthy, or a SMART report (as in step 1 of your work) with reallocated
    or pending sectors, or older than an hour, is a finding.
-4. **Units that failed quietly.** `systemctl --failed` on every host, and
+4. **Units that failed quietly.** `systemctl list-units --failed` on every host, and
    `systemctl list-timers --all` for a timer whose last run is far older
    than its schedule, or that never ran.
 5. **Promises.** For each of your items finished in the last week (listed

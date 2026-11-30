@@ -484,6 +484,7 @@ class Door:
                 raise Refused(f"The tree could not be unpacked for evaluation: {e}") from None
             for host in self.roll:
                 argv = ["nix", "eval", "--raw", "--no-write-lock-file",
+                        "--option", "allow-import-from-derivation", "false",  # evaluating must not build
                         f"path:{where}#nixosConfigurations.{host}.config.system.build.toplevel.drvPath"]
                 try:
                     rc, drv, err = await asyncio.wait_for(self.run(argv, cwd=where), self.eval_timeout_s)

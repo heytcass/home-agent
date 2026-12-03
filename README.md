@@ -14,25 +14,20 @@ there is nothing worth saying.
 ```text
 alerts   zpool tank on silverstone: 1 device with read errors
 fleet    Taking this. Reading the pool and the disk.
-fleet    Proposal for item 12: /dev/sdc has 14 reallocated sectors and the
-         weekly scrub has been failing since the 9th because its timer
-         points at a pool name that no longer exists. Fix is one line in
-         hosts/silverstone/zfs.nix:
+fleet    Silverstone's weekly scrub has not run since the 9th: its timer
+         points at a pool that no longer exists. One-line fix. Deploy it?
 
-           hosts/silverstone/zfs.nix   +1 -1
-
-         Touches silverstone only. I'll check the scrub starts and the timer
-         is listed. Rollback is automatic if the host is unhealthy after the
-         switch. The disk itself needs replacing; that part is yours.
-         👍 to deploy, 👎 to drop.
+           hosts/silverstone/zfs.nix   +1 -1   silverstone only
 tom      👍
-fleet    Deployed to silverstone and confirmed healthy. Scrub started at
-         20:41, timer next fires Sunday. Closing item 12.
+fleet    Done. The scrub started at 20:41 and the timer fires Sunday.
+         Separate: /dev/sdc has 14 reallocated sectors and needs replacing.
+         That part is yours.
 ```
 
 That exchange is the whole product: a problem said once, investigated before
-anyone is asked, a proposal that fits in one message, a thumbs-up, and a
-result that was checked.
+anyone is asked, a proposal short enough to answer at a glance, a thumbs-up,
+and a result that was checked. How it was found, how it will be checked,
+and how it rolls back stay out of the message until you reply "why".
 
 ## How it behaves
 
@@ -53,6 +48,10 @@ The rules are in [BRIEF.md](BRIEF.md). The short version:
   is pitched first and built only after a yes.
 - **One unprompted item a day, at most.** A ceiling, never a quota. Most
   days the right number is zero.
+- **One board, kept current.** A single pinned message lists what needs
+  you (each line links to the message your thumb goes on), what is in
+  progress, and what was finished this week. The front desk edits it in
+  place, so it is never a new message. Write "board" to get a fresh one.
 
 ## The safety model
 

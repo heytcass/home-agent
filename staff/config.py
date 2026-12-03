@@ -55,7 +55,7 @@ class Config:
     clock_start_hour: int = 8  # local hour from which the clock may start work
     clock_end_hour: int = 21  # local hour at which it stops starting work, and its runs stop posting
     clock_share: float = 0.60  # the clock starts nothing that could take the day past this share of the cap
-    clock_runs_per_day: int = 2  # backlog and follow-through runs per member per day, rounds not counted
+    clock_runs_per_day: int = 6  # backlog and follow-through runs per member per day, rounds not counted
     backlog_budget_usd: float = 1.00
     round_budget_usd: float = 0.50
     wake_budget_usd: float = 0.50  # a follow-through the member asked for with wake_me()

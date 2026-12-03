@@ -42,8 +42,14 @@ SOURCE_WAIT_S = 180  # longest a run waits for the door to publish main before s
 # They wait on a host, or on the door evaluating every host, so their time is not the run's.
 SLOW_TOOLS = ("propose_change", "deploy", "act", "flake_update")
 DESK_MARK = "written by the front desk"  # heads the block Tom approves; no member text may carry it
-MAX_PROPOSAL = 1500  # characters of member text above the desk's block
-MAX_SHOWN = 60  # changed lines the desk prints in a proposal
+# Tom answers from a phone with a thumb. A message he has to study is one he does not read, so
+# every kind has a ceiling in characters and the tools refuse anything longer.
+MAX_SAY = {"chat": 280, "result": 280, "question": 400, "pitch": 500}
+MAX_PROPOSAL = 400  # member text above the desk's block
+MAX_ANSWER = 1500  # say() when Tom wrote last on the item: he asked, so the answer may run longer
+MAX_SHOWN = 12  # changed lines the desk prints in a proposal
+SHORTER = ("Tom reads this on a phone. Say what it is and what you need from him, and leave out how you "
+           "found it, how you will check it, and how it rolls back: he asks if he wants those.")
 MAX_OPENED = 3  # items one run may open (or put on a backlog)
 WAKE_AHEAD_MAX = 14 * 86400  # furthest ahead wake_me() may promise a check
 _HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
@@ -71,6 +77,11 @@ RULES = """\
 5. Pitch, then build. Investigation is free. Anything beyond a small fix is pitched first:
    what it is, how Tom would use it, what changes for him day to day, then yes or no.
 6. Everything is readable in the room: content inline, never a file path on a server.
+   Short enough to answer at a glance: what it is, in plain words, and what you need from him.
+   Leave out how you found it, how you will check it, and how it rolls back. He replies "why" or
+   "more" when he wants those, and then you may run longer. say() and the propose tools refuse a
+   message over its limit (a chat or a result 280 characters, a proposal or a question 400, a
+   pitch 500).
 7. Tom answers with a thumbs-up, a thumbs-down, or a short reply. End every message that needs a
    decision with one clear yes/no question, phrased so that yes means "go ahead with what you
    suggest". Send it with say(kind="question"): that marks the item as waiting on Tom, and his
@@ -321,8 +332,8 @@ def _change_block(reply: dict, hosts: list[str]) -> str:
         lines.append("This changes flake.nix, which controls where code comes from.")
     shown = _changed_lines(str(reply.get("diff") or ""))
     if total > MAX_SHOWN or reply.get("diff_truncated"):
-        lines.append(f"{total} changed lines, too many to show here. Ask for the diff if you want to read it "
-                     "before you answer.")
+        lines.append(f"{total} changed lines, too many to show here. Reply \"diff\" to read them before you "
+                     "answer.")
     elif sum(not g.startswith("@@ ") for g in shown) != total:
         lines.append(f"The {total} changed lines could not be read out of the door's diff, so they are not "
                      "shown. Ask for the diff before you answer.")
@@ -523,6 +534,10 @@ class Runner:
                 return _err("text is empty")
             if _marked(text):
                 return _err(f'Not sent: only the front desk writes "{DESK_MARK}". Take it out and send again.')
+            most = MAX_ANSWER if ledger.last_sender(item_id) == ledger.tom else MAX_SAY.get(kind, MAX_PROPOSAL)
+            if len(text) > most:
+                return _err(f"Not sent: the text is {len(text)} characters and the most for a {kind} is {most}. "
+                            f"{SHORTER} Cut it down and send again.")
             try:
                 await send(kind, text)
             except RuleBroken as e:
@@ -720,7 +735,7 @@ class Runner:
                 return _err(f'Refused: only the front desk writes "{DESK_MARK}". Take it out and call again.')
             if len(text) > MAX_PROPOSAL:
                 return _err(f"Refused: the text is {len(text)} characters and the most is {MAX_PROPOSAL}. "
-                            "Tom reads this on a phone; cut it down and call again.")
+                            f"{SHORTER} Cut it down and call again.")
             if text.count("```") % 2:
                 return _err("Refused: a code block in the text is not closed. Close it and call again.")
             if "?" not in text:
@@ -739,8 +754,8 @@ class Runner:
 
         @tool("propose_change", "Propose a change to the flake. patch: `git format-patch --stdout` output from "
               "your work folder. hosts: names separated by commas. text: your message to Tom, ending with a "
-              "yes/no question, at most 1500 characters. The front desk adds the commit, the changed files and "
-              "lines, and the hosts itself.",
+              f"yes/no question, at most {MAX_PROPOSAL} characters. The front desk adds the commit, the changed "
+              "files and lines, and the hosts itself.",
               {"patch": str, "hosts": str, "text": str})
         async def propose_change(args):
             text, patch = (args.get("text") or "").strip(), args.get("patch") or ""
@@ -764,7 +779,7 @@ class Runner:
 
         @tool("propose_action", "Propose one restart or reboot. verb: restart | reboot. host: one host. "
               "unit: the unit to restart (empty for a reboot). text: your message to Tom, ending with a yes/no "
-              "question. The front desk adds exactly what will run and where.",
+              f"question, at most {MAX_PROPOSAL} characters. The front desk adds exactly what will run and where.",
               {"verb": str, "host": str, "unit": str, "text": str})
         async def propose_action(args):
             verb, unit, text = args.get("verb", ""), (args.get("unit") or "").strip(), (args.get("text") or "").strip()

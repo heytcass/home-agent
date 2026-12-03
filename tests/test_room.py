@@ -113,7 +113,21 @@ def test_markdown():
 
 class FakeClient:
     def __init__(self):
-        self.sent = []
+        self.sent, self.state, self.redacted, self.may_pin = [], {}, [], True
+
+    async def room_get_state_event(self, room_id, type_, state_key=""):
+        if type_ not in self.state:
+            return type("E", (), {"status_code": "M_NOT_FOUND"})()
+        return type("R", (), {"content": self.state[type_]})()
+
+    async def room_put_state(self, room_id, type_, content, state_key=""):
+        if not self.may_pin:
+            return type("E", (), {"status_code": "M_FORBIDDEN"})()
+        self.state[type_] = content
+        return type("R", (), {"event_id": "$state"})()
+
+    async def room_redact(self, room_id, event_id, reason=None):
+        self.redacted.append(event_id)
 
     async def room_send(self, room_id, type_, content):
         self.sent.append((room_id, type_, content))
@@ -188,3 +202,32 @@ def test_a_pill_alone_counts_as_a_mention(cfg):
 def test_no_mention_leaves_the_text_alone(cfg):
     got = classify(cfg, msg(TOM, "the fleeting chiefdom", **{"m.mentions": {"user_ids": ["@nobody:example.org"]}}))
     assert got.mentions == () and got.text == "the fleeting chiefdom"
+
+
+async def test_the_board_is_posted_once_and_then_edited_in_place(room):
+    chief = room._clients["chief"] = FakeClient()
+    first = await room.board("**Nothing needs you.**")
+    assert first == "$sent" and "m.relates_to" not in chief.sent[0][2]
+    assert room.ledger.item_for_event(first).state == "closed"  # a thumbs-up on the board approves nothing
+    assert await room.board("**Needs you: 1**", first) == first
+    edit = chief.sent[1][2]
+    assert edit["m.relates_to"] == {"rel_type": "m.replace", "event_id": first}
+    assert edit["m.new_content"]["body"] == "**Needs you: 1**" and edit["body"] == "* **Needs you: 1**"
+    assert edit["m.new_content"]["formatted_body"] == "<p><strong>Needs you: 1</strong></p>"
+
+
+async def test_pinning_keeps_other_pins_and_says_when_it_may_not(room):
+    chief = room._clients["chief"] = FakeClient()
+    assert await room.pin("$b1")
+    chief.state["m.room.pinned_events"] = {"pinned": ["$toms", "$b1"]}
+    assert await room.pin("$b2", instead_of="$b1")
+    assert chief.state["m.room.pinned_events"] == {"pinned": ["$toms", "$b2"]}
+    chief.may_pin = False
+    assert not await room.pin("$b3", instead_of="$b2")
+    await room.unsay("$b1")
+    assert chief.redacted == ["$b1"]
+
+
+def test_a_link_address_is_never_read_as_emphasis():
+    got = markdown_to_html("[a `b`](https://matrix.to/#/!r:e.org/$x-_y_-z) and _c_")
+    assert got == '<p><a href="https://matrix.to/#/!r:e.org/$x-_y_-z">a <code>b</code></a> and <em>c</em></p>'

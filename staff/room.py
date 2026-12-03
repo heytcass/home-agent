@@ -173,15 +173,21 @@ def _inline(text: str) -> str:
         codes.append(f"<code>{html.escape(m.group(1))}</code>")
         return f"\0{len(codes) - 1}\0"
 
+    def unstash(t: str) -> str:
+        return re.sub(r"\0(\d+)\0", lambda m: codes[int(m.group(1))], t)
+
+    def link(m: re.Match) -> str:
+        # Set aside like code: an address may hold "_" or "*", which are not emphasis.
+        codes.append(f'<a href="{m.group(2)}">{unstash(m.group(1))}</a>')
+        return f"\0{len(codes) - 1}\0"
+
     text = re.sub(r"`([^`\n]+)`", stash, text)
     text = html.escape(text)
-    text = re.sub(
-        r"\[([^\]]+)\]\(((?:https?://|mailto:)[^\s)]+)\)", r'<a href="\2">\1</a>', text
-    )
+    text = re.sub(r"\[([^\]]+)\]\(((?:https?://|mailto:)[^\s)]+)\)", link, text)
     text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
     text = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<em>\1</em>", text)
     text = re.sub(r"(?<![\w_])_(?!\s)(.+?)(?<!\s)_(?![\w_])", r"<em>\1</em>", text)
-    return re.sub(r"\0(\d+)\0", lambda m: codes[int(m.group(1))], text)
+    return unstash(text)
 
 
 def _blocks(text: str) -> str:
@@ -223,6 +229,11 @@ def markdown_to_html(text: str) -> str:
         pos = m.end()
     out.append(_blocks(text[pos:]))
     return "".join(out)
+
+
+def _text(text: str) -> dict:
+    return {"msgtype": "m.text", "body": text, "format": "org.matrix.custom.html",
+            "formatted_body": markdown_to_html(text)}
 
 
 # -- the room ------------------------------------------------------------------
@@ -303,12 +314,7 @@ class Room:
     ) -> str:
         unprompted = self.ledger.check_send(item_id, kind)  # RuleBroken: send nothing
         check_no_paths(text)
-        content: dict = {
-            "msgtype": "m.text",
-            "body": text,
-            "format": "org.matrix.custom.html",
-            "formatted_body": markdown_to_html(text),
-        }
+        content = _text(text)
         if reply_to:
             content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
         resp = await self._client(member).room_send(self.cfg.room_id, "m.room.message", content)
@@ -317,6 +323,41 @@ class Room:
             raise RuntimeError(f"could not send as {member}: {resp}")
         self.ledger.record_message(event_id, item_id, self.cfg.members[member].user_id, kind, unprompted)
         return event_id
+
+    # -- the board ---------------------------------------------------------------
+
+    async def board(self, text: str, event_id: str | None = None) -> str:
+        """Post the board as the chief, or, given its event id, edit it in place. An edit is
+        not a new message: clients show it where the first one was and notify nobody."""
+        content = _text(text)
+        if event_id:
+            star = _text(text)  # what a client that cannot show edits falls back to
+            star["body"], star["formatted_body"] = "* " + star["body"], "* " + star["formatted_body"]
+            content = {**star, "m.new_content": content,
+                       "m.relates_to": {"rel_type": "m.replace", "event_id": event_id}}
+        resp = await self._client("chief").room_send(self.cfg.room_id, "m.room.message", content)
+        sent = getattr(resp, "event_id", None)
+        if not sent:
+            raise RuntimeError(f"could not {'edit' if event_id else 'post'} the board: {resp}")
+        if event_id:
+            return event_id
+        # It hangs on the desk's own closed item, so a thumbs-up on the board approves nothing.
+        self.ledger.record_message(sent, self.ledger.desk_item().id, self.cfg.members["chief"].user_id, "system")
+        return sent
+
+    async def pin(self, event_id: str, instead_of: str | None = None) -> bool:
+        """Pin a message as the chief and keep whatever else is pinned. False when the room
+        does not let the chief pin; Tom can then pin it himself."""
+        chief = self._client("chief")
+        got = await chief.room_get_state_event(self.cfg.room_id, "m.room.pinned_events")
+        now = getattr(got, "content", None)
+        pinned = [e for e in (now.get("pinned") if isinstance(now, dict) else None) or [] if e not in (instead_of, event_id)]
+        resp = await chief.room_put_state(self.cfg.room_id, "m.room.pinned_events", {"pinned": [*pinned, event_id]})
+        return bool(getattr(resp, "event_id", None))
+
+    async def unsay(self, event_id: str) -> None:
+        """Take one of the chief's own messages out of the room."""
+        await self._client("chief").room_redact(self.cfg.room_id, event_id)
 
     async def react(self, member: str, event_id: str, emoji: str) -> None:
         content = {"m.relates_to": {"rel_type": "m.annotation", "event_id": event_id, "key": emoji}}

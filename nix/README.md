@@ -98,7 +98,7 @@ The clock (ARCHITECTURE.md, "The clock"), which starts silent work and
 never a message: `clock.startHour` (`8`) and `clock.endHour` (`21`), the
 local hours in which it starts work and after which its runs post nothing;
 `clock.shareOfDailyCap` (`0.6`), the share of `dailyCapUsd` it may bring
-the day's spend to; `clock.runsPerDay` (`2`), backlog and follow-through
+the day's spend to; `clock.runsPerDay` (`6`), backlog and follow-through
 runs per member per day; `clock.backlogBudgetUsd` (`1.0`),
 `clock.roundBudgetUsd` (`0.5`), and `clock.followUpBudgetUsd` (`0.5`), the
 budget of each run. Per member, `members.<name>.rounds` (`[ "09:00" ]`):

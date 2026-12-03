@@ -189,12 +189,14 @@ Host settings live in `/etc/staff-deploy.conf`: `REVERT_AFTER_S` (default
 
 A proposal fixes a scope on the item: the commit (or the unit and verb) and
 the hosts. Under the member's text the front desk writes its own block from
-the door's `prepare` reply: the commit, the files, the diff itself (up to 60
-changed lines), which hosts it evaluates on and which of them it changes (and
+the door's `prepare` reply: the commit, the files, the diff itself (up to 12
+changed lines; past that Tom replies "diff" to read it), which hosts it evaluates on and which of them it changes (and
 any proposed host it leaves alone, or changed host it leaves out), and a
 warning when `flake.nix` changes. Member text may not
-contain the block's heading and is capped at 1500 characters, so the block
-is always the last thing in the message.
+contain the block's heading and is capped at 400 characters, so the block
+is always the last thing in the message. Every other message has a cap
+too (`MAX_SAY` in `staff/runner.py`); a member may run to 1500 characters
+only when Tom wrote last on the item, which is how "why" and "more" work.
 
 The yes is stored on the scope, not on the item. It is set only when Tom's
 thumbs-up or yes-reply targets that proposal message. A bare "ok" counts
@@ -241,7 +243,8 @@ three kinds of run, in this order of claim:
    staff starts. Tom's come first, then the oldest. An item waiting on Tom
    (`pitched`, `proposed`, `waiting`, or answered by the member and not yet
    by him) is not picked up, nor one whose message was held today, nor one
-   the clock already ran today. `tend` never wakes a backlog item as
+   the clock already ran twice today. A backlog run carries its item as far
+   as it can (to a proposal, if a fix is in reach), not one step. `tend` never wakes a backlog item as
    stale; only the clock does, so all its work stays under these limits.
 
 What the clock checks before it starts anything:
@@ -253,8 +256,8 @@ What the clock checks before it starts anything:
 | One clock run at a time, and never for a member with a run queued or in flight | | `clock_busy`, `FrontDesk._idle` |
 | Spent today, plus runs in flight at their budgets, plus this run's budget, at most `clock.shareOfDailyCap` of the daily cap; and the month must cover the budget | 60% of $3.00 | `FrontDesk._affords` |
 | Its own budget per run, in place of `per_run_cap_usd` | backlog $1.00, round $0.50, follow-through $0.50 | `Runner.run(budget_usd=)` |
-| Backlog and follow-through runs per member per day (rounds are separate) | 2 | `clock_runs` table |
-| Each backlog item at most once a day | | `clock_runs` table |
+| Backlog and follow-through runs per member per day (rounds are separate) | 6 | `clock_runs` table |
+| Each backlog item at most twice a day, an hour apart | | `clock_runs` table, `FrontDesk._backlog_ready` |
 
 Whether a clock-started run may then speak is decided where every message
 is: `Ledger.check_send`, with the same one-a-day ceiling. A handoff during
@@ -265,3 +268,20 @@ Tables, in `items.db`: `backlog(item_id, added_by, ts)`,
 `wakes(id, item_id, member, due_ts, note, started_ts)`, and
 `clock_runs(id, ts, member, kind, item_id, slot)`. A row in `clock_runs`
 (and `started_ts` on a wake) is written before the run is queued.
+
+## The board
+
+One message in the room shows where everything stands, so Tom never has to
+scroll for it or remember it: what needs him (each line a link to the ask),
+what is in progress, and what was finished in the last week
+(`staff/board.py`). No model writes it; it is the item list, rendered.
+
+`FrontDesk.show_board` looks once a minute and edits the message in place
+(`m.replace`) only when its text changed. An edit is not a new message and
+notifies nobody, so the rule that no message exists because a timer fired
+still holds. The first board is the one new message: it is posted in the
+daytime, pinned by the chief if the room lets it (otherwise Tom pins it
+once), and recorded on the front desk's own closed item, so a thumbs-up on
+it approves nothing. When Tom writes "board" or "status", the old one is
+removed and a fresh one is posted and pinned; no member is woken. The
+message's event id and last text are in the `kept` table.

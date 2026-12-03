@@ -436,7 +436,7 @@ in
       };
       runsPerDay = mkOption {
         type = types.ints.unsigned;
-        default = 2;
+        default = 6;
         description = "Backlog and follow-through runs the clock may start per member per day. Rounds are not counted; they run at their own times.";
       };
       backlogBudgetUsd = usd "Budget of one backlog run the clock starts, in US dollars." 1.0;

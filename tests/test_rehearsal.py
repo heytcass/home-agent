@@ -415,11 +415,8 @@ async def investigate_and_propose(fleet: Hand) -> None:
     await fleet.bash("cd flake && git commit --quiet -am 'disk-health: spell its state directory right'")
     patch = await fleet.bash("cd flake && git format-patch --stdout origin/main")
 
-    text = ("disk-health fails on monza, so no disk is being checked:\n"
-            f"```\n{log}\n```\n"
-            "The shared module misspells its state directory. I fixed the name. "
-            "I will check the unit is active on each host. "
-            "Rollback: each switch reverts by itself unless healthy. Deploy to suzuka, then monza?")
+    text = ("disk-health fails on monza, so no disk there is being checked. The shared module misspells "
+            "its state directory; the fix is one word. Deploy to suzuka, then monza?")
     said = await fleet.must("propose_change", patch=patch, hosts="suzuka, monza", text=text)
     assert "Nothing runs until Tom says yes" in said
 
@@ -559,8 +556,9 @@ async def stop_after_failed_canary(fleet: Hand) -> None:
     for host in ("suzuka", "monza"):  # the failed canary used the yes: no second try, no later host
         ok, refused = await fleet.call("deploy", host=host, action="switch")
         assert not ok and "Tom has not said yes" in refused
-    await fleet.must("say", kind="result", text=f"The switch of suzuka failed its health check and went back by "
-                                                 f"itself; monza was not touched. The door said: {said[:300]}")
+    await fleet.must("say", kind="result", text="The fix did not deploy: suzuka did not come back healthy within 300 s and "
+                                                 "went back to its previous system by itself. Monza was not touched. "
+                                                 "I am reading why.")
     fleet_md_says("Tell Tom once what the door said.")
 
 
@@ -589,4 +587,4 @@ async def test_a_canary_that_fails_its_health_check_goes_back_and_stops_the_roll
     await w.desk.tend()
     await settle(w)
     assert len(w.script.prompts) == 2
-    assert [m.content["body"][:24] for m in w.matrix.messages("fleet")][-1] == "The switch of suzuka fai"
+    assert [m.content["body"][:24] for m in w.matrix.messages("fleet")][-1] == "The fix did not deploy: "

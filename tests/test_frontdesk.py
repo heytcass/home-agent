@@ -38,6 +38,18 @@ class FakeRoom:
     async def typing(self, member, on):
         pass
 
+    async def board(self, text, event_id=None):
+        self.boards = getattr(self, "boards", [])
+        self.boards.append((event_id, text))
+        return event_id or f"$board{len(self.boards)}"
+
+    async def pin(self, event_id, instead_of=None):
+        self.pinned = (event_id, instead_of)
+        return True
+
+    async def unsay(self, event_id):
+        self.unsaid = getattr(self, "unsaid", []) + [event_id]
+
 
 @dataclass
 class Result:
@@ -960,14 +972,20 @@ async def test_the_clock_starts_nothing_the_month_cannot_pay_for(desk):
     assert desk.runner.runs == []
 
 
-async def test_a_member_gets_two_clock_runs_a_day_and_each_item_one(desk):
-    ids = [on_backlog(desk, f"job {n}") for n in range(3)]
+async def test_a_member_gets_six_clock_runs_a_day_and_each_item_two_an_hour_apart(desk):
+    ids = [on_backlog(desk, f"job {n}") for n in range(4)]
     at(desk, 9)
-    await ticks(desk, 5)
-    assert [r[1] for r in desk.runner.runs] == ids[:2]
+    await ticks(desk, 6)
+    assert [r[1] for r in desk.runner.runs] == ids  # each once: a second run right behind the first adds nothing
+    at(desk, 11)
+    await ticks(desk, 6)
+    assert [r[1] for r in desk.runner.runs] == [*ids, ids[0], ids[1]]  # oldest first again, six a day
+    at(desk, 13)
+    await ticks(desk, 6)
+    assert len(desk.runner.runs) == 6
     at(desk, 9, days=1)
-    await ticks(desk, 5)
-    assert [r[1] for r in desk.runner.runs] == [*ids[:2], ids[0], ids[1]]  # oldest first again, two a day
+    await ticks(desk, 2)
+    assert [r[1] for r in desk.runner.runs][6:] == ids[:2]
 
 
 async def test_a_held_backlog_item_waits_for_tomorrow(desk):
@@ -1126,3 +1144,42 @@ async def test_a_handoff_from_a_clock_run_waits_for_the_clock(desk):
     assert [r[0] for r in desk.runner.runs] == ["fleet"]  # nothing started for chief outside the clock
     await ticks(desk)
     assert desk.runner.runs[1][:2] == ("chief", iid)  # the chief's own backlog turn
+
+
+# -- the board -----------------------------------------------------------------
+
+
+def at_hour(desk, hour):
+    t = time.localtime(desk.clock.t)
+    desk.clock.t = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, hour, 0, 0, 0, 0, -1))
+
+
+async def test_the_board_is_one_message_edited_only_when_the_list_changed(desk):
+    at_hour(desk, 3)
+    await desk.show_board()
+    assert not hasattr(desk.room, "boards")  # the first board is a new message: not at night, unasked
+    at_hour(desk, 10)
+    await desk.show_board()
+    await desk.show_board()
+    assert desk.room.boards == [(None, "**Nothing needs you.** In progress: 0 · Done this week: 0")]
+    assert desk.room.pinned == ("$board1", None)
+    await desk.on_message(msg("why is spa slow?"))
+    at_hour(desk, 3)  # an edit is not a new message, so the hour does not matter
+    await desk.show_board()
+    await desk.show_board()
+    assert [b[0] for b in desk.room.boards] == [None, "$board1"]
+    assert "- why is spa slow? · fleet, new" in desk.room.boards[1][1]
+    assert desk.room.said == []  # the board never goes through say(): it is nobody's unprompted item
+
+
+async def test_tom_asks_for_the_board_and_gets_a_fresh_one(desk):
+    at_hour(desk, 10)
+    await desk.show_board()
+    at_hour(desk, 23)
+    for n, words in enumerate(("board", "Status?")):
+        await desk.on_message(msg(words, event_id=f"$ask{n}"))
+    assert [b[0] for b in desk.room.boards] == [None, None, None]
+    assert desk.room.unsaid == ["$board1", "$board2"] and desk.room.pinned == ("$board3", "$board2")
+    assert desk.ledger.open_items() == [] and desk.queue.empty()  # no item, no member woken
+    await desk.on_message(msg("what is the status of the backup?", event_id="$other"))
+    assert len(desk.ledger.open_items()) == 1  # a real question is still a request

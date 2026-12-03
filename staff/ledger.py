@@ -124,6 +124,11 @@ CREATE TABLE IF NOT EXISTS clock_runs (
   item_id INTEGER,
   slot TEXT NOT NULL DEFAULT ''    -- round: 'YYYY-MM-DD HH:MM', so one slot runs once
 );
+-- What the front desk itself must remember across a restart (the board's message, for one).
+CREATE TABLE IF NOT EXISTS kept (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 """
 
 
@@ -604,6 +609,24 @@ class Ledger:
             (member, since, ROUND_KEY + "%"),
         )
         return [self._item(r) for r in rows]
+
+    def finished_since(self, since: float) -> list[Item]:
+        """Items where something changed and was checked since then, newest first: the ones
+        that went through 'done'. A question that was only answered is not one of them."""
+        rows = self.db.execute(
+            "SELECT * FROM items WHERE state IN ('verified','closed') AND updated_ts>=?"
+            " AND id IN (SELECT item_id FROM log WHERE what='-> done') ORDER BY updated_ts DESC, id DESC",
+            (since,),
+        )
+        return [self._item(r) for r in rows]
+
+    def keep(self, key: str, value: str) -> None:
+        self.db.execute("INSERT OR REPLACE INTO kept(key, value) VALUES (?,?)", (key, value))
+        self.db.commit()
+
+    def kept(self, key: str) -> str | None:
+        row = self.db.execute("SELECT value FROM kept WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
 
     def wake_started(self, wake_id: int) -> None:
         self.db.execute("UPDATE wakes SET started_ts=? WHERE id=?", (self.now(), wake_id))

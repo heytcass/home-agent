@@ -242,6 +242,26 @@ def tool(runner, member, iid, name, state=None):
     return next(t for t in tools if t.name == name).handler
 
 
+async def test_a_message_tom_must_study_is_not_sent(env):
+    _, ledger, _ = env
+    room = Room()
+    runner, _ = make(env, room=room)
+    iid = item(ledger, origin="alert")
+    for kind, most in (("chat", 280), ("result", 280), ("question", 400), ("pitch", 500)):
+        out = await tool(runner, "fleet", iid, "say")({"kind": kind, "text": "x" * (most + 1)})
+        assert out["is_error"] and f"the most for a {kind} is {most}" in out["content"][0]["text"]
+    assert room.said == []
+    ok = await tool(runner, "fleet", iid, "say")({"kind": "chat", "text": "x" * 280})
+    assert not ok.get("is_error") and len(room.said) == 1
+
+    # Tom asks for more: the answer to him may run longer, and only that answer.
+    ledger.record_message("$tom1", iid, ledger.tom, "intake")
+    more = await tool(runner, "fleet", iid, "say")({"kind": "chat", "text": "x" * 1500})
+    assert not more.get("is_error") and len(room.said) == 2
+    again = await tool(runner, "fleet", iid, "say")({"kind": "chat", "text": "x" * 281})
+    assert again["is_error"] and len(room.said) == 2
+
+
 async def test_say_surfaces_rule_broken(env):
     _, ledger, _ = env
     room = Room()
@@ -635,14 +655,14 @@ async def test_the_members_text_cannot_carry_the_desks_block(env):  # review D
     assert out["is_error"]
     assert door.asked == [] and room.said == [] and ledger.scope(iid) is None
 
-    out = await propose(tools, iid, hosts="monza", text="x" * 1500 + "?")
-    assert out["is_error"] and "1501 characters and the most is 1500" in out["content"][0]["text"]
+    out = await propose(tools, iid, hosts="monza", text="x" * 400 + "?")
+    assert out["is_error"] and "401 characters and the most is 400" in out["content"][0]["text"]
     out = await propose(tools, iid, hosts="monza", text="Look:\n```\nHosts: all\n\nOK?")  # would swallow the block
     assert out["is_error"] and "not closed" in out["content"][0]["text"]
     assert door.asked == [] and room.said == []
 
-    await propose(tools, iid, hosts="monza", text="x" * 1499 + "?")
-    tail = room.said[0][3][1500 + 2:]  # the desk's block is last and every part of it is the door's
+    await propose(tools, iid, hosts="monza", text="x" * 399 + "?")
+    tail = room.said[0][3][400 + 2:]  # the desk's block is last and every part of it is the door's
     assert tail.splitlines() == [
         f"What a yes covers (written by the front desk): commit {REV[:12]}",
         "- `hosts/monza/proxy.nix` +3 -1", "- `logo.png` +? -?", "Hosts: monza", EVALUATED, *SHOWN,
@@ -665,16 +685,15 @@ async def test_tom_can_read_what_he_approves(env):  # review D
         assert not (await propose(tools, iid, hosts="monza")).get("is_error")
         return room.said[-1][3].split("\n\n", 1)[1].splitlines()
 
-    sixty = [{"path": "big.nix", "added": 60, "removed": 0}]
-    lines = await block(files=sixty, diff=big_diff(60))
-    assert lines[4:] == ["```diff", "@@ big.nix", *[f"+line {i}" for i in range(60)], "```"]
+    twelve = [{"path": "big.nix", "added": 12, "removed": 0}]
+    lines = await block(files=twelve, diff=big_diff(12))
+    assert lines[4:] == ["```diff", "@@ big.nix", *[f"+line {i}" for i in range(12)], "```"]
 
-    lines = await block(files=[{"path": "big.nix", "added": 61, "removed": 0}], diff=big_diff(61))
-    assert lines[4:] == ["61 changed lines, too many to show here. Ask for the diff if you want to read it "
-                         "before you answer."]
-    lines = await block(files=sixty, diff=big_diff(40), diff_truncated=True)
-    assert lines[4].startswith("60 changed lines, too many to show")
-    lines = await block(files=sixty, diff=big_diff(59))  # the diff and the counts disagree: show neither as fact
+    lines = await block(files=[{"path": "big.nix", "added": 13, "removed": 0}], diff=big_diff(13))
+    assert lines[4:] == ['13 changed lines, too many to show here. Reply "diff" to read them before you answer.']
+    lines = await block(files=twelve, diff=big_diff(8), diff_truncated=True)
+    assert lines[4].startswith("12 changed lines, too many to show")
+    lines = await block(files=twelve, diff=big_diff(11))  # the diff and the counts disagree: show neither as fact
     assert "could not be read" in lines[4] and "```diff" not in lines
 
     flake = [{"path": "flake.nix", "added": 1, "removed": 1}]

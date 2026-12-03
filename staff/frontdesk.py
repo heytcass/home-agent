@@ -18,7 +18,7 @@ import time
 
 import aiohttp
 
-from . import policy
+from . import board, policy
 from .config import Config
 from .ledger import APPROVAL_LASTS, AWAITING_TOM, DESK_KEY, ROUND_KEY, Ledger, RuleBroken, is_round
 
@@ -29,12 +29,15 @@ NO = {"👎", "👎️", "❌"}
 YES_WORDS = re.compile(r"^\s*(yes|yep|yeah|do it|go|go ahead|approved?|ship it|ok|okay)[.! ]*$", re.I)
 NO_WORDS = re.compile(r"^\s*(no|nope|drop it|don'?t|skip it|not now)[.! ]*$", re.I)
 
+BOARD = re.compile(r"^\s*(the\s+)?(board|status)[.!? ]*$", re.I)  # Tom asks where everything stands
 THANKS = re.compile(r"^\s*(thanks|thank you|thx|ty|got it|perfect|great|nice|all good)[.! ]*$", re.I)
 
 ANSWERED_KEPT = 72 * 3600  # an answered item Tom never came back to is shelved after this
 MAX_HANDOFFS_PER_DAY = 2  # per item, so two members cannot pass it back and forth
 STALE_AFTER = 30 * 60  # an item with work owed and nobody on it
 MAX_WAKES_PER_DAY = 3  # per item, so a stuck item cannot burn the budget
+BACKLOG_RUNS_PER_ITEM = 2  # clock runs per backlog item per day: one to carry it, one more if that fell short
+BACKLOG_AGAIN_AFTER = 3600  # and the second not right behind the first
 QUIET = (21, 8)  # no reminders between 21:00 and 08:00
 WORK_OWED = {"noticed", "investigated", "approved", "done", "verified"}
 # Dollars per million tokens (input, output), to record what the router call cost.
@@ -68,6 +71,9 @@ class FrontDesk:
     async def on_message(self, msg) -> None:
         """Tom wrote in the room. Claim it at once, then work out what it is about."""
         await self._quietly(self.room.react("chief", msg.event_id, "👀"))
+        if not msg.reply_to and BOARD.match(msg.text):
+            await self.show_board(fresh=True)  # no item, no member, no model: the list is the answer
+            return
         item = self.ledger.item_for_event(msg.reply_to) if msg.reply_to else None
         owner, body, look_up, target, stray = None, msg.text, item is None, msg.reply_to, False
         if item is not None and item.alert_key == DESK_KEY:
@@ -436,6 +442,42 @@ class FrontDesk:
                 log.exception("tend failed")
             await asyncio.sleep(every)
 
+    # -- the board -----------------------------------------------------------
+
+    async def show_board(self, fresh: bool = False) -> None:
+        """Keep the board current: one message, edited in place when the item list changed.
+        `fresh` posts it anew at the bottom of the room, because Tom asked where things
+        stand, and takes the old one away so there is only ever one."""
+        now = self.now()
+        text = board.render(self.ledger, self.cfg.room_id, now)
+        old = self.ledger.kept("board event")
+        if old and not fresh:
+            if text != self.ledger.kept("board text"):
+                await self.room.board(text, old)
+                self.ledger.keep("board text", text)
+            return
+        hour = time.localtime(now).tm_hour
+        if not fresh and (hour >= QUIET[0] or hour < QUIET[1]):
+            return  # the first board is a new message, and nothing new is posted at night unasked
+        new = await self.room.board(text)
+        self.ledger.keep("board event", new)
+        self.ledger.keep("board text", text)
+        if old:
+            await self._quietly(self.room.unsay(old))
+        try:
+            if not await self.room.pin(new, instead_of=old):
+                log.info("the chief may not pin in this room; Tom pins the board himself")
+        except Exception:
+            log.exception("could not pin the board")
+
+    async def board_forever(self, every: float = 60) -> None:
+        while True:
+            try:
+                await self.show_board()
+            except Exception:
+                log.exception("the board could not be updated")
+            await asyncio.sleep(every)
+
     # -- the clock -----------------------------------------------------------
     # The clock may start silent work, never a message. It starts one run at a
     # time, only inside its hours, only for a member that is idle, and only
@@ -585,9 +627,10 @@ class FrontDesk:
                      "unprompted item, so send it only if it earns that.")
         prompt = (
             f"The clock started this run: you are idle, and this is the next item on your backlog. {whose} "
-            "Nothing is on fire. Take the next step in the item's flow: investigate, then pitch or propose, "
-            "or ask with your best guess. Speak only if you found or finished something worth Tom's time; "
-            "otherwise record what you found with move() and stop. The clock brings you back for the next step."
+            "Nothing is on fire. Carry it as far as this run allows, and do not stop at a finding you could "
+            "act on: investigate, and if a fix is in reach, prepare it and propose it; otherwise pitch, or ask "
+            "with your best guess. Speak only if you found or finished something worth Tom's time. If you "
+            "must stop short, record where you got to with move(), so the next run starts from there."
         )
         return self._clock_start("backlog", member, item.id, prompt, budget, end)
 
@@ -599,7 +642,12 @@ class FrontDesk:
             return False  # the member answered and it is Tom's turn
         if self._held_today(item.id, now):
             return False  # its message is held until tomorrow
-        return not self.ledger.clock_runs_today(member, ("backlog",), item.id)  # once a day each
+        if self.ledger.clock_runs_today(member, ("backlog",), item.id) >= BACKLOG_RUNS_PER_ITEM:
+            return False
+        # This member's own last run on it: an item handed over is new to its new owner.
+        last = self.ledger.db.execute("SELECT MAX(ts) FROM clock_runs WHERE kind='backlog' AND item_id=? AND member=?",
+                                      (item.id, member)).fetchone()[0] or 0.0
+        return now - last >= BACKLOG_AGAIN_AFTER
 
     async def clock_forever(self, every: float = 60) -> None:
         while True:
@@ -646,6 +694,7 @@ async def amain() -> None:
             desk.worker(),
             desk.tend_forever(),
             desk.clock_forever(),
+            desk.board_forever(),
         )
     finally:
         await local.close()
